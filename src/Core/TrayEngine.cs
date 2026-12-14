@@ -20,24 +20,40 @@ internal sealed class TrayItem
     public ulong ImageFingerprint;
     public bool Boxed;
     public bool Pending;
+    public uint OwnerProcessId;
+    public DateTime MissingSince;
     public string SelectionIdentity;
     public Rectangle Anchor;
+    internal Rectangle LastVisibleBounds;
+    internal DateTime LastRehiddenAt;
     public string Key { get { return Guid != Guid.Empty ? Guid.ToString("D") : Window.ToInt64().ToString("X") + ":" + Id; } }
+    internal string Label(string fallback)
+    {
+        string name = String.IsNullOrWhiteSpace(Tip) ? fallback : Tip.Replace('\n',' ').Replace('\r',' ').Trim();
+        int split = SelectionIdentity == null ? -1 : SelectionIdentity.IndexOf('~');
+        return split < 0 ? name : name + " (#" + SelectionIdentity.Substring(split + 1) + ")";
+    }
 }
 
 internal sealed class TrayEngine : IDisposable
 {
     private const uint WM_COPYDATA = 0x4A, WM_USER = 0x400, WM_ACTIVATEAPP = 0x1C, WM_COMMAND = 0x111;
     private const uint NIF_MESSAGE = 1, NIF_ICON = 2, NIF_TIP = 4, NIF_STATE = 8, NIF_GUID = 0x20;
+    private const uint NIS_HIDDEN = 1;
     private const uint NIM_ADD = 0, NIM_MODIFY = 1, NIM_DELETE = 2, NIM_SETVERSION = 4;
     private const uint SWP_NOSIZE = 1, SWP_NOMOVE = 2, SWP_NOACTIVATE = 0x10;
     private readonly Dictionary<string, TrayItem> items = new Dictionary<string, TrayItem>();
     private readonly System.Windows.Forms.Timer topTimer = new System.Windows.Forms.Timer();
     private readonly Dictionary<TrayItem,DateTime> clickVisibility = new Dictionary<TrayItem,DateTime>();
+    private readonly List<TrayItem> visibilityWatch = new List<TrayItem>();
+    private int watchIndex;
+    private readonly uint reconcileMessage;
+    private bool reconcilePosted;
     private readonly WndProc proc;
     private readonly MouseHookProc captureMouseProc;
     private IntPtr captureMouseHook;
     private bool refreshPending;
+    private bool pendingRefreshCanRetry;
     internal bool DragInProgress;
     internal string LastOperationError = "";
     internal readonly HashSet<int> DiscoveryDenied = new HashSet<int>();
@@ -46,13 +62,21 @@ internal sealed class TrayEngine : IDisposable
     private IntPtr window;
     private ushort atom;
     private DateTime captureUntil;
-    private DateTime nextPrune;
+    private DateTime retryRefreshUntil;
+    private DateTime nextInventoryCheck;
     private bool disposed;
     private bool selectionDirty;
     private readonly string className = "Shell_TrayWnd";
     private readonly string recoveryPath;
     private readonly string selectionPath;
-    private readonly HashSet<string> selections = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+    private readonly HashSet<string> selections = new HashSet<string>(StringComparer.Ordinal);
+    private Dictionary<long,DateTime> ownerRetries = new Dictionary<long,DateTime>();
+    private readonly HashSet<string> missingOwnerPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+    private readonly HashSet<string> lastMissingSelections = new HashSet<string>(StringComparer.Ordinal);
+    private readonly HashSet<long> notifiedOwnersForMissing = new HashSet<long>();
+    private bool ownersChanged = true;
+    private DateTime nextOwnerCheck;
+    private int ownerCheckSeconds = 2;
     private readonly List<TrayItem> unresolvedRemovals = new List<TrayItem>();
     public event Action Changed;
 
@@ -127,27 +151,51 @@ internal sealed class TrayEngine : IDisposable
     {
         recoveryPath = recoveryFile;
         selectionPath = selectionFile;
-        if (selectionPath != null && File.Exists(selectionPath))
-            foreach (var line in File.ReadAllLines(selectionPath)) if (line.Length > 0) selections.Add(line);
+        LoadSelections();
         realTray = FindRealTray();
         if (realTray == IntPtr.Zero) throw new InvalidOperationException(TrayText.TextFor(TextKey.TaskbarNotFound));
         proc = HandleMessage;
+        reconcileMessage = RegisterWindowMessageW("TrayBox.ReconcileCollectedIcons");
         captureMouseProc = CaptureMouse;
         var wc = new WndClass { Proc = proc, Class = className, Instance = GetModuleHandleW(null) };
         atom = RegisterClassW(ref wc);
         if (atom == 0) throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
         topTimer.Interval = 250;
         topTimer.Tick += delegate {
-            if (window != IntPtr.Zero && DateTime.UtcNow >= captureUntil) StopCapture();
-            if (refreshPending && !AnyMouseButtonDown()) Refresh();
-            if (!IsWindow(realTray)) realTray = FindRealTray();
-            EndClickVisibility();
-            foreach (var icon in Snapshot()) if (icon.Pending && icon.Callback!=0) { icon.Pending = false; Hide(icon, true); }
+            var now = DateTime.UtcNow;
+            if (window != IntPtr.Zero && now >= captureUntil) StopCapture();
+            if (!IsWindow(realTray))
+            {
+                realTray = FindRealTray();
+                nextInventoryCheck = DateTime.MinValue;
+            }
+            bool idle = !DragInProgress && !AnyMouseButtonDown();
+            if (refreshPending && idle) Refresh(pendingRefreshCanRetry);
+            EndClickVisibility(now);
+            bool checkInventory = now >= nextInventoryCheck;
+            if (IsWindow(realTray))
+            {
+                if (!IsCapturing && (!checkInventory || !idle)) CheckVisibleBoxedIcons();
+                if (idle)
+                {
+                    if (checkInventory) PruneClosedWindows();
+                    ReconcileSelections(now, checkInventory);
+                    if (checkInventory)
+                    {
+                        nextInventoryCheck = now.AddSeconds(2);
+                        if (!IsCapturing) DiscoverMissingSelections(now);
+                    }
+                }
+            }
             if (selectionDirty && TrySaveSelections()) Notify();
-            if (DateTime.UtcNow >= nextPrune) { nextPrune = DateTime.UtcNow.AddSeconds(2); PruneClosedWindows(); }
         };
         topTimer.Start();
         StartCapture();
+    }
+    private void LoadSelections()
+    {
+        if (selectionPath != null && File.Exists(selectionPath))
+            foreach (var line in File.ReadAllLines(selectionPath)) if (line.Length > 0) selections.Add(line);
     }
 
     private static IntPtr FindRealTray()
@@ -190,19 +238,52 @@ internal sealed class TrayEngine : IDisposable
     }
     private void OnCaptureUserInput(uint message)
     {
-        if (message == 0x201 || message == 0x204 || message == 0x207 || message == 0x20b) StopCapture();
+        if (message != 0x201 && message != 0x204 && message != 0x207 && message != 0x20b) return;
+        bool retry = DateTime.UtcNow < retryRefreshUntil;
+        StopCapture();
+        if (retry && !refreshPending)
+        {
+            refreshPending = true;
+            pendingRefreshCanRetry = false;
+        }
     }
     private void StopCapture()
     {
+        retryRefreshUntil = DateTime.MinValue;
+        reconcilePosted = false;
         if (captureMouseHook != IntPtr.Zero) { UnhookWindowsHookEx(captureMouseHook); captureMouseHook = IntPtr.Zero; }
         if (window == IntPtr.Zero) return;
         DestroyWindow(window); window = IntPtr.Zero;
     }
-    public void Refresh()
+    public void Refresh() { Refresh(true); }
+    private void Refresh(bool canRetry)
     {
-        if (!StartCapture()) { refreshPending = true; return; }
+        if (!StartCapture()) { refreshPending = true; pendingRefreshCanRetry = canRetry; return; }
         refreshPending = false;
-        SendNotifyMessageW(new IntPtr(0xffff), RegisterWindowMessageW("TaskbarCreated"), IntPtr.Zero, IntPtr.Zero);
+        retryRefreshUntil = canRetry ? DateTime.UtcNow.AddMilliseconds(800) : DateTime.MinValue;
+        uint message = RegisterWindowMessageW("TaskbarCreated");
+        if (message == 0) return;
+        if (visibilityWatch.Count == 0)
+            SendNotifyMessageW(new IntPtr(0xffff), message, IntPtr.Zero, IntPtr.Zero);
+        else
+        {
+            // Steam deletes and recreates its icon in response to this message.
+            // Known owners keep their registrations. Missing icons of the same
+            // app can still be requested explicitly through targeted discovery.
+            var knownOwners = new HashSet<uint>();
+            foreach (var item in visibilityWatch)
+            {
+                uint pid;
+                if (item.MissingSince == DateTime.MinValue && GetWindowThreadProcessId(item.Window,out pid) != 0 && pid == item.OwnerProcessId)
+                    knownOwners.Add(pid);
+            }
+            EnumWindows(delegate(IntPtr hwnd, IntPtr unused) {
+                uint pid;
+                if (GetWindowThreadProcessId(hwnd,out pid) != 0 && !knownOwners.Contains(pid))
+                    SendNotifyMessageW(hwnd,message,IntPtr.Zero,IntPtr.Zero);
+                return window != IntPtr.Zero;
+            },IntPtr.Zero);
+        }
     }
     // Notify only windows belonging to explicitly identified processes, including
     // message-only owners missed by HWND_BROADCAST. Never signal Explorer or self.
@@ -249,41 +330,245 @@ internal sealed class TrayEngine : IDisposable
     internal bool IsCapturing { get { return window != IntPtr.Zero; } }
     internal IntPtr NativeTrayWindow { get { return realTray; } }
     public List<TrayItem> Snapshot() { return new List<TrayItem>(items.Values); }
+    internal bool ContainsItem(TrayItem item)
+    {
+        TrayItem current;
+        return item != null && items.TryGetValue(item.Key,out current) && current == item;
+    }
+    private static bool HasSameOwner(TrayItem item,out uint pid)
+    {
+        return GetWindowThreadProcessId(item.Window,out pid) != 0 && pid != 0 && pid == item.OwnerProcessId;
+    }
     private void PruneClosedWindows()
     {
         bool changed = false;
         foreach (var item in Snapshot())
         {
-            if (item.Window == IntPtr.Zero || IsWindow(item.Window)) continue;
-            items.Remove(item.Key); if (item.Image != null) item.Image.Dispose(); changed = true;
+            if (item.Window == IntPtr.Zero) continue;
+            uint pid;
+            if (GetWindowThreadProcessId(item.Window, out pid) != 0 && (item.OwnerProcessId == 0 || pid == item.OwnerProcessId)) continue;
+            RemoveItem(item); changed = true;
         }
         if (changed)
         {
-            if (recoveryPath != null) { try { WriteRecovery(); } catch (IOException) { } catch (UnauthorizedAccessException) { } }
+            TryWriteRecovery();
             Notify();
         }
     }
+    private void RemoveItem(TrayItem item)
+    {
+        if (item.SelectionIdentity != null) ownersChanged = true;
+        items.Remove(item.Key);
+        visibilityWatch.Remove(item);
+        clickVisibility.Remove(item);
+        if (item.Image != null) item.Image.Dispose();
+    }
+
+    private void UpdateMissingOwnerPaths()
+    {
+        ownersChanged = false;
+        nextOwnerCheck = DateTime.MinValue;
+        ownerCheckSeconds = 2;
+        missingOwnerPaths.Clear();
+        var missing = MissingSelections();
+        if (!lastMissingSelections.SetEquals(missing))
+        {
+            ownerRetries.Clear();
+            notifiedOwnersForMissing.Clear();
+            lastMissingSelections.Clear();
+            lastMissingSelections.UnionWith(missing);
+        }
+        foreach (string selection in missing)
+        {
+            string path, icon;
+            if (DescribeSelection(selection, out path, out icon)) missingOwnerPaths.Add(path);
+        }
+    }
+
+    internal List<string> MissingSelections()
+    {
+        var missing = new HashSet<string>(selections, selections.Comparer);
+        foreach (var item in items.Values)
+            if (item.Callback != 0 && item.SelectionIdentity != null) missing.Remove(item.SelectionIdentity);
+        var result = new List<string>(missing);
+        result.Sort(StringComparer.Ordinal);
+        return result;
+    }
+
+    internal static bool DescribeSelection(string selection, out string path, out string icon)
+    {
+        path = icon = "";
+        int slot = selection.IndexOf('~');
+        try
+        {
+            string decoded = Encoding.UTF8.GetString(Convert.FromBase64String(slot < 0 ? selection : selection.Substring(0, slot)));
+            int split = decoded.LastIndexOf('|');
+            if (split <= 0 || split == decoded.Length - 1) return false;
+            path = decoded.Substring(0, split);
+            icon = decoded.Substring(split + 1);
+            if (slot >= 0) icon += " (#" + selection.Substring(slot + 1) + ")";
+            return true;
+        }
+        catch (FormatException) { return false; }
+    }
+
+    internal bool ForgetMissingSelection(string selection)
+    {
+        if (!MissingSelections().Contains(selection)) return false;
+        selections.Remove(selection);
+        ownersChanged = true;
+        selectionDirty = !TrySaveSelections();
+        Notify();
+        return true;
+    }
+
+    private void DiscoverMissingSelections(DateTime now)
+    {
+        if (ownersChanged)
+        {
+            UpdateMissingOwnerPaths();
+            if (missingOwnerPaths.Count == 0) ownerRetries.Clear();
+        }
+        if (missingOwnerPaths.Count == 0 || now < nextOwnerCheck) return;
+        var retries = new Dictionary<long,DateTime>();
+        var targets = new Dictionary<int,long>();
+        int session;
+        using (var own = Process.GetCurrentProcess()) session = own.SessionId;
+        foreach (string path in missingOwnerPaths)
+        {
+            string name;
+            try { name = Path.GetFileNameWithoutExtension(path); }
+            catch (ArgumentException) { continue; }
+            if (String.IsNullOrWhiteSpace(name) || name.Equals("explorer", StringComparison.OrdinalIgnoreCase)) continue;
+            foreach (var process in Process.GetProcessesByName(name)) using (process)
+            {
+                try
+                {
+                    string actual; long created; int level, error;
+                    if (process.SessionId != session || !ProcessAccess.TryRead((uint)process.Id, out actual, out created, out level, out error)
+                        || !String.Equals(path, actual, StringComparison.OrdinalIgnoreCase)) continue;
+                    DateTime retry;
+                    bool tried = ownerRetries.TryGetValue(created, out retry);
+                    if (now >= retry)
+                    {
+                        // One refresh can reveal sibling icons. Repeatedly asking
+                        // a healthy owner about an offline sibling rebuilds its
+                        // existing icons every 30 seconds in apps such as Steam.
+                        if (!notifiedOwnersForMissing.Contains(created) || !visibilityWatch.Exists(item => item.OwnerProcessId == (uint)process.Id && item.MissingSince == DateTime.MinValue))
+                            targets[process.Id] = created;
+                        retry = now.AddSeconds(tried ? 30 : 4);
+                    }
+                    retries[created] = retry;
+                }
+                catch (InvalidOperationException) { }
+                catch (System.ComponentModel.Win32Exception) { }
+            }
+        }
+        ownerRetries = retries;
+        nextOwnerCheck = now.AddSeconds(ownerCheckSeconds);
+        ownerCheckSeconds = Math.Min(30, ownerCheckSeconds * 2);
+        foreach (var retry in retries.Values)
+            if (retry < nextOwnerCheck) nextOwnerCheck = retry;
+        notifiedOwnersForMissing.IntersectWith(retries.Keys);
+        if (targets.Count > 0 && RefreshProcesses(targets.Keys))
+            foreach (int pid in DiscoveryNotified) notifiedOwnersForMissing.Add(targets[pid]);
+    }
+
+    internal void ReconcileSelections(DateTime now, bool checkInventory)
+    {
+        if (!checkInventory)
+        {
+            bool pending = false;
+            foreach (var item in items.Values) if (item.Pending) { pending = true; break; }
+            if (!pending) return;
+        }
+        bool removed = false;
+        foreach (var item in Snapshot())
+        {
+            if ((!item.Pending && !checkInventory) || clickVisibility.ContainsKey(item)) continue;
+            bool wasPending = item.Pending;
+            item.Pending = false;
+            if (!item.Boxed)
+            {
+                if (item.Callback != 0 && item.SelectionIdentity != null && selections.Contains(item.SelectionIdentity)) Hide(item, true);
+                continue;
+            }
+
+            // A registered icon can be recreated outside a scan. Reapply the user's
+            // choice by its shell identity and give a temporary deletion time to recover.
+            var bounds = Rectangle.Empty;
+            if (!wasPending && !IsCapturing && item.MissingSince == DateTime.MinValue &&
+                QueryIconRectangle(item,out bounds) == 1) continue; // S_FALSE: registered but hidden.
+            if (RehideBoxedIcon(item,bounds)) continue;
+            if (item.MissingSince == DateTime.MinValue) item.MissingSince = now;
+            else if (now - item.MissingSince >= TimeSpan.FromSeconds(2))
+            {
+                RemoveItem(item);
+                removed = true;
+            }
+        }
+        if (!removed) return;
+        TryWriteRecovery();
+        Notify();
+    }
+    private void CheckVisibleBoxedIcons()
+    {
+        // Bound cross-process rectangle queries per tick, even during unrelated
+        // mouse input. The full inventory still handles unavailable rectangles.
+        int count = Math.Min(4, visibilityWatch.Count);
+        for (int i = 0; i < count && visibilityWatch.Count > 0; i++)
+        {
+            if (watchIndex >= visibilityWatch.Count) watchIndex = 0;
+            var item = visibilityWatch[watchIndex++];
+            if (clickVisibility.ContainsKey(item)) continue;
+            Rectangle bounds;
+            if (GetIconBounds(item,out bounds)) RehideBoxedIcon(item,bounds);
+        }
+    }
+    private bool RehideBoxedIcon(TrayItem item,Rectangle bounds)
+    {
+        if (!SetShellHidden(item,true)) return false;
+        if (!bounds.IsEmpty)
+        {
+            item.LastVisibleBounds = bounds;
+            item.LastRehiddenAt = DateTime.UtcNow;
+        }
+        item.Pending = false;
+        item.MissingSince = DateTime.MinValue;
+        return true;
+    }
     internal TrayItem FindVisibleIconAt(Point point)
     {
+        bool needsAccessibleBounds;
+        return FindVisibleIconAt(point,out needsAccessibleBounds);
+    }
+    internal TrayItem FindVisibleIconAt(Point point,out bool needsAccessibleBounds)
+    {
+        needsAccessibleBounds=false;
         TrayItem match = null;
         foreach (var item in Snapshot())
         {
             if (item.Boxed || item.Callback == 0 || IsOwnIcon(item)) continue;
             Rectangle bounds;
-            if (!GetIconBounds(item, out bounds) || !bounds.Contains(point)) continue;
-            if (match != null) return null;
+            if (!GetIconBounds(item, out bounds)) { needsAccessibleBounds=true; continue; }
+            if (!bounds.Contains(point)) continue;
+            if (match != null) { needsAccessibleBounds=false; return null; }
             match = item;
         }
         return match;
     }
     internal static bool GetIconBounds(TrayItem item, out Rectangle bounds)
     {
-        bounds = Rectangle.Empty;
+        return QueryIconRectangle(item,out bounds) == 0 && !bounds.IsEmpty;
+    }
+    private static int QueryIconRectangle(TrayItem item,out Rectangle bounds)
+    {
         var id = new NotifyIconIdentifier { Size = (uint)Marshal.SizeOf(typeof(NotifyIconIdentifier)), Window = item.Window, Id = item.Id, Guid = item.Guid };
         NativeRect rect;
-        if (Shell_NotifyIconGetRect(ref id, out rect) != 0 || rect.Right <= rect.Left || rect.Bottom <= rect.Top) return false;
-        bounds = Rectangle.FromLTRB(rect.Left, rect.Top, rect.Right, rect.Bottom);
-        return true;
+        int result = Shell_NotifyIconGetRect(ref id,out rect);
+        bounds = result == 0 && rect.Right > rect.Left && rect.Bottom > rect.Top ?
+            Rectangle.FromLTRB(rect.Left,rect.Top,rect.Right,rect.Bottom) : Rectangle.Empty;
+        return result;
     }
     internal bool TryGetBounds(TrayItem item, out Rectangle bounds)
     {
@@ -306,13 +591,22 @@ internal sealed class TrayEngine : IDisposable
     {
         try
         {
+            if (m == reconcileMessage && reconcileMessage != 0)
+            {
+                if (!reconcilePosted) return IntPtr.Zero;
+                reconcilePosted = false;
+                if (!disposed && !DragInProgress && !AnyMouseButtonDown()) ReconcileSelections(DateTime.UtcNow,false);
+                return IntPtr.Zero;
+            }
             if (m == WM_COPYDATA && l != IntPtr.Zero)
             {
                 var cd = (CopyData)Marshal.PtrToStructure(l, typeof(CopyData));
                 if (cd.Kind.ToInt64() == 1 && cd.Data != IntPtr.Zero && cd.Size >= 8 + 16)
                 {
                     uint action = unchecked((uint)Marshal.ReadInt32(cd.Data, 4));
-                    CaptureWire(action, IntPtr.Add(cd.Data, 8), cd.Size - 8);
+                    IntPtr result = IsWindow(realTray) ? SendMessageW(realTray, m, w, l) : IntPtr.Zero;
+                    try { CaptureWire(action, IntPtr.Add(cd.Data, 8), cd.Size - 8); } catch { }
+                    return result;
                 }
                 else if (cd.Kind.ToInt64() == 3 && cd.Data != IntPtr.Zero && cd.Size >= 40)
                 {
@@ -359,6 +653,7 @@ internal sealed class TrayEngine : IDisposable
             if (count < Marshal.OffsetOf(typeof(WireIcon), "Callback").ToInt32() + 4) data.Flags &= ~NIF_MESSAGE;
             if (count < Marshal.OffsetOf(typeof(WireIcon), "Icon").ToInt32() + 4) data.Flags &= ~NIF_ICON;
             if (count < Marshal.OffsetOf(typeof(WireIcon), "Tip").ToInt32() + 2) data.Flags &= ~NIF_TIP;
+            if (count < Marshal.OffsetOf(typeof(WireIcon), "StateMask").ToInt32() + 4) data.Flags &= ~NIF_STATE;
             if (count < Marshal.OffsetOf(typeof(WireIcon), "Guid").ToInt32() + 16) data.Flags &= ~NIF_GUID;
             if (action == NIM_SETVERSION && count < Marshal.OffsetOf(typeof(WireIcon), "Version").ToInt32() + 4) return;
             Capture(action, data);
@@ -373,17 +668,61 @@ internal sealed class TrayEngine : IDisposable
         TrayItem item;
         if (!items.TryGetValue(candidate.Key, out item))
         {
-            foreach (var old in items.Values) if (old.Window == candidate.Window && old.Id == candidate.Id) { item = old; break; }
+            foreach (var old in items.Values)
+                if (old.Window == candidate.Window && old.Id == candidate.Id && (candidate.Guid == Guid.Empty || old.Guid == Guid.Empty)) { item = old; break; }
+        }
+        uint owner;
+        GetWindowThreadProcessId(candidate.Window,out owner);
+        if (item != null && item.Window == candidate.Window && item.OwnerProcessId != 0 && owner != item.OwnerProcessId)
+        {
+            if (action != NIM_ADD || owner == 0) return;
+            // The window handle and numeric icon ID can be recycled independently of our inventory timer.
+            bool hadRecovery = item.Boxed;
+            RemoveItem(item);
+            if (hadRecovery) TryWriteRecovery();
+            item = null;
         }
         if (action == NIM_DELETE)
         {
-            if (item != null) { items.Remove(item.Key); if (item.Image != null) item.Image.Dispose(); Notify(); }
+            if (item == null || item.Window != candidate.Window) return;
+            if (item.Boxed)
+            {
+                if (item.MissingSince == DateTime.MinValue) item.MissingSince = DateTime.UtcNow;
+                item.Pending = false;
+            }
+            else { RemoveItem(item); Notify(); }
             return;
         }
         if (action != NIM_ADD && action != NIM_MODIFY && action != NIM_SETVERSION) return;
+        if (item == null && action != NIM_ADD && (data.Flags & (NIF_MESSAGE | NIF_ICON | NIF_TIP)) == 0) return;
         bool changed = false;
+        if (item != null && item.Window != candidate.Window)
+        {
+            if (action != NIM_ADD) return;
+            // Keep the choice for a returning GUID, but retire references held by
+            // gestures and menus that started on the old callback window.
+            if (item.Boxed)
+            {
+                string identity = Identity(candidate);
+                if (identity == null || item.SelectionIdentity == null ||
+                    (item.SelectionIdentity != identity && !item.SelectionIdentity.StartsWith(identity+"~",StringComparison.Ordinal))) return;
+                candidate.Boxed = true;
+                candidate.SelectionIdentity = item.SelectionIdentity;
+                candidate.OwnerProcessId = owner;
+                items[candidate.Key] = candidate;
+                if (!TryWriteRecovery()) { items[item.Key] = item; return; }
+            }
+            RemoveItem(item);
+            if (candidate.Boxed) visibilityWatch.Add(candidate);
+            item = null;
+        }
         if (item == null) { item = candidate; items[item.Key] = item; changed = true; }
-        if ((data.Flags & NIF_MESSAGE) != 0 && item.Callback != data.Callback) { item.Callback = data.Callback; changed = true; }
+        if (action == NIM_ADD || item.OwnerProcessId == 0) item.OwnerProcessId = owner;
+        bool lackedCallback = item.Callback == 0;
+        if ((data.Flags & NIF_MESSAGE) != 0 && item.Callback != data.Callback) {
+            if (item.SelectionIdentity != null) ownersChanged = true;
+            item.Callback = data.Callback; changed = true;
+        }
         if ((data.Flags & NIF_TIP) != 0 && item.Tip != (data.Tip ?? "")) { item.Tip = data.Tip ?? ""; changed = true; }
         if (action == NIM_SETVERSION && item.Version != data.Version) { item.Version = data.Version; changed = true; }
         if ((data.Flags & NIF_ICON) != 0 && data.Icon != 0)
@@ -404,11 +743,20 @@ internal sealed class TrayEngine : IDisposable
             catch (System.Runtime.InteropServices.ExternalException) { }
             finally { if (icon != null) icon.Dispose(); }
         }
-        if (action == NIM_ADD && !item.Boxed && selections.Count > 0)
+        bool becameVisible = action == NIM_MODIFY && (data.Flags & NIF_STATE) != 0 &&
+            (data.StateMask & NIS_HIDDEN) != 0 && (data.State & NIS_HIDDEN) == 0;
+        if (item.Boxed && (action == NIM_ADD || becameVisible))
         {
-            string identity = Identity(item);
-            if (identity != null && selections.Contains(identity)) { item.SelectionIdentity = identity; item.Pending = true; }
+            if (action == NIM_ADD) item.MissingSince = DateTime.MinValue;
+            item.Pending = true;
         }
+        if (!item.Boxed && item.Callback != 0 && (action == NIM_ADD || lackedCallback) && selections.Count > 0)
+        {
+            string identity = SelectionKey(item);
+            if (identity != null && selections.Contains(identity)) { item.SelectionIdentity = identity; item.Pending = true; ownersChanged = true; }
+        }
+        if (item.Pending && window != IntPtr.Zero && reconcileMessage != 0 && !reconcilePosted)
+            reconcilePosted = PostMessageW(window,reconcileMessage,IntPtr.Zero,IntPtr.Zero);
         if (changed) Notify();
     }
     private void Notify() { var handler = Changed; if (handler != null) handler(); }
@@ -428,6 +776,7 @@ internal sealed class TrayEngine : IDisposable
 
     public bool Hide(TrayItem item, bool hide)
     {
+        if (!ContainsItem(item)) { LastOperationError=TrayText.TextFor(TextKey.IdentityChanged); return false; }
         bool wasBoxed = item.Boxed;
         if (hide && recoveryPath != null)
         {
@@ -437,10 +786,17 @@ internal sealed class TrayEngine : IDisposable
         }
         bool success = SetShellHidden(item,hide);
         if(!success) LastOperationError=TrayText.TextFor(TextKey.WindowsVisibilityFailed);
-        if(success) clickVisibility.Remove(item);
-        if (success) item.Boxed = hide;
+        if (success)
+        {
+            if (hide && !wasBoxed) visibilityWatch.Add(item);
+            else if (!hide) visibilityWatch.Remove(item);
+            clickVisibility.Remove(item);
+            item.Boxed = hide;
+            item.Pending = false;
+            item.MissingSince = DateTime.MinValue;
+        }
         else item.Boxed = wasBoxed;
-        if (recoveryPath != null) { try { WriteRecovery(); } catch { } }
+        if (recoveryPath != null && (!hide || !success)) { try { WriteRecovery(); } catch { } }
         if (item.Boxed != wasBoxed) Notify();
         return success;
     }
@@ -450,7 +806,43 @@ internal sealed class TrayEngine : IDisposable
         int error;
         return Identity(item,out error);
     }
-    internal static string SelectionKey(TrayItem item) { return item.SelectionIdentity ?? Identity(item); }
+    internal string SelectionKey(TrayItem item)
+    {
+        if (item.SelectionIdentity != null) return item.SelectionIdentity;
+        string identity = Identity(item);
+        return identity == null ? null : AssignSelectionSlot(item, identity);
+    }
+
+    // Legacy single-icon records own slot one. Identical registrations have no
+    // durable per-instance ID, so a returning window takes a free saved slot.
+    internal string AssignSelectionSlot(TrayItem item, string identity)
+    {
+        if (item.SelectionIdentity != null) return item.SelectionIdentity;
+        var occupied = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var other in items.Values)
+            if (other.SelectionIdentity != null) occupied.Add(other.SelectionIdentity);
+        string chosen = null;
+        string prefix = identity + "~";
+        int best = Int32.MaxValue;
+        foreach (string saved in selections)
+        {
+            if (occupied.Contains(saved)) continue;
+            if (saved == identity) { chosen = saved; break; }
+            int slot;
+            if (saved.StartsWith(prefix, StringComparison.Ordinal) &&
+                Int32.TryParse(saved.Substring(prefix.Length), out slot) && slot >= 2 && slot < best)
+            { chosen = saved; best = slot; }
+        }
+        if (chosen == null)
+        {
+            chosen = identity;
+            for (int slot = 2; occupied.Contains(chosen); slot++)
+                chosen = prefix + slot.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        }
+        item.SelectionIdentity = chosen;
+        ownersChanged = true;
+        return chosen;
+    }
     private static string Identity(TrayItem item,out int error)
     {
         error=0;
@@ -477,12 +869,14 @@ internal sealed class TrayEngine : IDisposable
     public bool SetBoxed(TrayItem item, bool boxed)
     {
         LastOperationError="";
+        if (!ContainsItem(item)) { LastOperationError=TrayText.TextFor(TextKey.IdentityChanged); return false; }
         if (IsOwnIcon(item)) { LastOperationError=TrayText.TextFor(TextKey.TrayBoxIcon); return false; }
         if (boxed && item.Callback==0) { LastOperationError=TrayText.TextFor(TextKey.CantCollectMissingCallback); return false; }
         if (boxed && !IsWindow(item.Window)) { LastOperationError=TrayText.TextFor(TextKey.CollectWindowGone); return false; }
-        string identity = item.SelectionIdentity ?? Identity(item);
+        string identity = SelectionKey(item);
         if (boxed && identity == null) { LastOperationError=BoxingIssue(item) ?? TrayText.TextFor(TextKey.IdentityChanged); return false; }
         bool wasSelected = identity != null && selections.Contains(identity);
+        ownersChanged = true;
         string previousIdentity = item.SelectionIdentity;
         if (!Hide(item, boxed)) return false;
         if (boxed) { selections.Add(identity); item.SelectionIdentity = identity; }
@@ -502,7 +896,6 @@ internal sealed class TrayEngine : IDisposable
             // file is locked. Keep the removal in memory and retry the write.
             selectionDirty = true;
         }
-        if (!boxed) item.SelectionIdentity = null;
         return true;
     }
     internal bool SelectionPersistencePending { get { return selectionDirty; } }
@@ -513,9 +906,9 @@ internal sealed class TrayEngine : IDisposable
         {
             foreach (var item in new List<TrayItem>(unresolvedRemovals))
             {
-                string identity = Identity(item);
+                string identity = SelectionKey(item);
                 if (identity == null) return false;
-                selections.Remove(identity); unresolvedRemovals.Remove(item);
+                selections.Remove(identity); unresolvedRemovals.Remove(item); ownersChanged = true;
             }
             string temp = selectionPath + ".new";
             File.WriteAllLines(temp, selections);
@@ -526,14 +919,21 @@ internal sealed class TrayEngine : IDisposable
         catch (UnauthorizedAccessException) { return false; }
     }
 
+    private bool TryWriteRecovery()
+    {
+        if (recoveryPath == null) return true;
+        try { WriteRecovery(); return true; }
+        catch (IOException) { return false; }
+        catch (UnauthorizedAccessException) { return false; }
+    }
+
     private void WriteRecovery()
     {
         var lines = new List<string>();
         foreach (var item in items.Values)
         {
             if (!item.Boxed) continue;
-            uint pid; GetWindowThreadProcessId(item.Window, out pid);
-            lines.Add(item.Window.ToInt64() + "|" + item.Id + "|" + item.Guid.ToString("D") + "|" + pid);
+            lines.Add(item.Window.ToInt64() + "|" + item.Id + "|" + item.Guid.ToString("D") + "|" + item.OwnerProcessId);
         }
         string temp = recoveryPath + ".new";
         File.WriteAllLines(temp, lines.ToArray());
@@ -555,7 +955,7 @@ internal sealed class TrayEngine : IDisposable
                 var hwnd = new IntPtr(handle); uint actualPid; GetWindowThreadProcessId(hwnd, out actualPid);
                 if (originalPid == 0 || actualPid != originalPid || !IsWindow(hwnd)) continue;
                 var data = new NotifyData { Size = (uint)Marshal.SizeOf(typeof(NotifyData)), Window = hwnd, Id = id,
-                    Flags = NIF_STATE, State = 0, StateMask = 1, Tip = "", Info = "", InfoTitle = "" };
+                    Flags = NIF_STATE, State = 0, StateMask = NIS_HIDDEN, Tip = "", Info = "", InfoTitle = "" };
                 if (guid != Guid.Empty) { data.Flags |= NIF_GUID; data.Guid = guid; }
                 if (!Shell_NotifyIconW(NIM_MODIFY, ref data)) failed = true;
             }
@@ -567,13 +967,15 @@ internal sealed class TrayEngine : IDisposable
     public bool Send(TrayItem item, uint message, Point point)
     {
         LastOperationError="";
-        if (item.Callback == 0 || !IsWindow(item.Window)) { LastOperationError=TrayText.TextFor(TextKey.CallbackOrWindowGone); return false; }
+        if (!ContainsItem(item)) { LastOperationError=TrayText.TextFor(TextKey.IdentityChanged); return false; }
+        uint pid;
+        if (item.Callback == 0 || !HasSameOwner(item,out pid)) { LastOperationError=TrayText.TextFor(TextKey.CallbackOrWindowGone); return false; }
         if(item.Boxed && item.Callback==6002 && message>=0x201 && message<=0x206) {
             var cls=new StringBuilder(80);
             GetClassNameW(item.Window,cls,cls.Capacity);
             if(cls.ToString()=="tray_icon_app" && !PrepareClickRectangle(item)) return false;
         }
-        uint pid; GetWindowThreadProcessId(item.Window, out pid); AllowSetForegroundWindow(pid);
+        AllowSetForegroundWindow(pid);
         long wp = item.Version >= 4 ? (uint)((ushort)point.X | ((uint)(ushort)point.Y << 16)) : item.Id;
         long lp = item.Version >= 4 ? (uint)((ushort)message | ((uint)(ushort)item.Id << 16)) : message;
         bool sent=SendNotifyMessageW(item.Window, item.Callback, new IntPtr(wp), new IntPtr(lp));
@@ -581,10 +983,12 @@ internal sealed class TrayEngine : IDisposable
         return sent;
     }
 
-    private static bool SetShellHidden(TrayItem item,bool hidden)
+    private bool SetShellHidden(TrayItem item,bool hidden)
     {
+        uint pid;
+        if (!ContainsItem(item) || !HasSameOwner(item,out pid)) return false;
         var data = new NotifyData { Size = (uint)Marshal.SizeOf(typeof(NotifyData)), Window = item.Window, Id = item.Id, Flags = NIF_STATE,
-            State = hidden ? 1u : 0u, StateMask = 1, Tip = "", Info = "", InfoTitle = "" };
+            State = hidden ? NIS_HIDDEN : 0, StateMask = NIS_HIDDEN, Tip = "", Info = "", InfoTitle = "" };
         if (item.Guid != Guid.Empty) { data.Flags |= NIF_GUID; data.Guid = item.Guid; }
         return Shell_NotifyIconW(NIM_MODIFY,ref data);
     }
@@ -603,14 +1007,14 @@ internal sealed class TrayEngine : IDisposable
         LastOperationError=TrayText.TextFor(TextKey.TryRestoreIcon);
         return false;
     }
-    private void EndClickVisibility()
+    private void EndClickVisibility(DateTime now)
     {
         if (clickVisibility.Count==0) return;
         foreach (var entry in new List<KeyValuePair<TrayItem,DateTime>>(clickVisibility)) {
-            if(DateTime.UtcNow<entry.Value) continue;
+            if(now<entry.Value) continue;
             var item=entry.Key; TrayItem current;
-            if (!item.Boxed || !items.TryGetValue(item.Key,out current) || current!=item || !IsWindow(item.Window) || SetShellHidden(item,true)) clickVisibility.Remove(item);
-            else clickVisibility[item]=DateTime.UtcNow.AddSeconds(1);
+            clickVisibility.Remove(item);
+            if (item.Boxed && items.TryGetValue(item.Key,out current) && current==item) item.Pending = true;
         }
     }
 

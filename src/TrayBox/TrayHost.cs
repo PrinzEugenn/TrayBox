@@ -14,6 +14,7 @@ internal sealed class TrayHost : IDisposable
     private readonly TrayEngine engine;
     private readonly MainWindow panel;
     private QuickMenu quickMenu;
+    private readonly string profileDir;
     private readonly System.Windows.Forms.Timer refresh;
     private bool disposed;
     internal TrayHost(App application, string[] args)
@@ -23,6 +24,7 @@ internal sealed class TrayHost : IDisposable
         if (!created) { app.Exit(); return; }
         string dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "TrayBox");
         Directory.CreateDirectory(dir);
+        profileDir = dir;
         string appearancePath = Path.Combine(dir,"appearance.ini");
         var appearance = AppearanceSettings.LoadFrom(appearancePath);
         TrayText.Use(appearance.Language);
@@ -41,25 +43,35 @@ internal sealed class TrayHost : IDisposable
             else if (e.Button == MouseButtons.Right) ShowQuickMenu();
         };
         refresh = new System.Windows.Forms.Timer { Interval = 700 };
-        refresh.Tick += delegate { refresh.Stop(); engine.Refresh(); }; refresh.Start();
+        refresh.Tick += delegate {
+            refresh.Stop();
+            engine.Refresh();
+            EnsureQuickMenu().WarmUp(panel.CurrentTheme, panel.AcrylicEnabled, panel.BackdropOpacity, panel.HighContrastEnabled, panel.AnimationsEnabled);
+        };
+        refresh.Start();
+    }
+    private QuickMenu EnsureQuickMenu()
+    {
+        if (quickMenu == null)
+        {
+            quickMenu = new QuickMenu(
+                profileDir,
+                delegate { panel.ShowBox(Cursor.Position); },
+                delegate { panel.OpenSettings(Cursor.Position); },
+                panel.RefreshTrayIcons,
+                Dispose);
+        }
+        return quickMenu;
     }
     private void ShowQuickMenu()
     {
-        if (quickMenu!=null) { quickMenu.Close(); quickMenu=null; }
-        var point=Cursor.Position;
-        var menu=new QuickMenu(point,panel.CurrentTheme,panel.AcrylicEnabled,
-            delegate { panel.ShowBox(point); },
-            delegate { panel.OpenSettings(point); },
-            delegate { engine.Refresh(); },
-            Dispose);
-        quickMenu=menu;
-        menu.Closed += delegate { if(quickMenu==menu) quickMenu=null; };
-        menu.Activate();
+        var point = Cursor.Position;
+        EnsureQuickMenu().ShowAt(point, panel.CurrentTheme, panel.AcrylicEnabled, panel.BackdropOpacity, panel.HighContrastEnabled, panel.AnimationsEnabled);
     }
     public void Dispose()
     {
         if (disposed) return; disposed = true;
-        if (quickMenu != null) { quickMenu.Close(); quickMenu=null; }
+        if (quickMenu != null) { quickMenu.Dispose(); quickMenu = null; }
         if (refresh != null) { refresh.Stop(); refresh.Dispose(); }
         if (panel != null) panel.Dispose();
         if (engine != null) engine.Dispose();

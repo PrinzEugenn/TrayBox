@@ -28,7 +28,9 @@ internal static class VisibleTrayInspector
             uint trayPid, overflowPid; GetWindowThreadProcessId(tray,out trayPid); GetWindowThreadProcessId(overflow,out overflowPid);
             if (overflow!=IntPtr.Zero && trayPid!=0 && trayPid==overflowPid && IsWindowVisible(overflow)) AddVisibleIcons(AutomationElement.FromHandle(overflow),result);
         }
-        catch (ElementNotAvailableException) { return null; } catch (System.Runtime.InteropServices.COMException) { return null; } catch (InvalidOperationException) { return null; }
+        catch (Exception error) when (error is ElementNotAvailableException || error is COMException ||
+            error is InvalidOperationException || error is ArgumentException || error is UnauthorizedAccessException ||
+            error is TimeoutException) { return null; }
         return result;
     }
     private static void AddVisibleIcons(AutomationElement root,List<VisibleTrayIcon> result)
@@ -57,6 +59,41 @@ internal static class VisibleTrayInspector
             if (bounds.TryGetValue(item.Key,out known) && icon.Bounds.Width<=80 && icon.Bounds.Height<=80 && known.Contains(icon.Bounds.Left+icon.Bounds.Width/2,icon.Bounds.Top+icon.Bounds.Height/2)) return true;
         }
         return false;
+    }
+    // During a click lease or an owner re-registration Explorer can briefly
+    // expose a collected icon. Names alone cannot distinguish a second instance.
+    internal static bool IsVisibleCollected(VisibleTrayIcon icon,IEnumerable<TrayItem> captured,bool capturing)
+    {
+        if(icon.Bounds.Width<=0 || icon.Bounds.Height<=0) return false;
+        string name=Normalize(icon.Name);
+        if(name.Length==0) return false;
+        var center=new System.Drawing.Point(icon.Bounds.Left+icon.Bounds.Width/2,icon.Bounds.Top+icon.Bounds.Height/2);
+        foreach(var item in captured)
+        {
+            if(!item.Boxed || Normalize(item.Tip)!=name) continue;
+            if((DateTime.UtcNow-item.LastRehiddenAt).TotalSeconds<1 && item.LastVisibleBounds.Contains(center)) return true;
+            if(!capturing && TrayEngine.GetIconBounds(item,out var bounds) && bounds.Contains(center)) return true;
+        }
+        return false;
+    }
+    // A cached rectangle can belong to a different icon after Explorer reorders
+    // the tray. Use the current visible inventory for the press that starts a drag.
+    internal static TrayItem MatchAt(System.Drawing.Point point, List<VisibleTrayIcon> icons, List<TrayItem> captured)
+    {
+        if(icons==null) return null;
+        VisibleTrayIcon hit=null;
+        foreach(var icon in icons)
+        {
+            if(!icon.Bounds.Contains(point)) continue;
+            if(hit!=null || icon.Bounds.Width>80 || icon.Bounds.Height>80) return null;
+            hit=icon;
+        }
+        if(hit==null) return null;
+        var match=MatchUniqueName(hit,captured);
+        if(match==null) return null;
+        foreach(var other in icons)
+            if(other!=hit && MatchUniqueName(other,captured)==match) return null;
+        return match;
     }
     internal static TrayItem MatchUniqueName(VisibleTrayIcon icon, IEnumerable<TrayItem> captured)
     {

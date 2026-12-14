@@ -18,6 +18,12 @@ internal struct BoxPosition
 {
     internal string Group, BeforeKey;
 }
+internal sealed class RemovedGroup
+{
+    internal BoxGroup Group;
+    internal int Index;
+    internal List<string> Keys;
+}
 internal sealed class BoxLayout
 {
     internal const string DefaultGroup = "default";
@@ -118,10 +124,25 @@ internal sealed class BoxLayout
         if(!ValidName(name)) throw new ArgumentException(TrayText.TextFor(TextKey.GroupNameLength));
         if(groups.Exists(g=>g.Id!=current && String.Equals(g.Name,name,StringComparison.OrdinalIgnoreCase))) throw new ArgumentException(TrayText.TextFor(TextKey.GroupNameTaken));
     }
-    internal void RemoveGroup(string id)
+    internal RemovedGroup RemoveGroup(string id)
     {
-        if(id==DefaultGroup || !HasGroup(id)) return;
+        int index=GroupIndex(id);
+        if(index<=0) return null;
+        var removed=new RemovedGroup { Group=groups[index],Index=index,
+            Keys=entries.FindAll(entry=>entry.Group==id).ConvertAll(entry=>entry.Key) };
         Commit(copy=> { var moved=copy.entries.FindAll(e=>e.Group==id); copy.entries.RemoveAll(e=>e.Group==id); foreach(var e in moved) { e.Group=DefaultGroup; copy.entries.Add(e); } copy.groups.RemoveAll(g=>g.Id==id); });
+        return removed;
+    }
+    internal void RestoreGroup(RemovedGroup removed)
+    {
+        Commit(copy=> {
+            copy.groups.Insert(Math.Min(removed.Index,copy.groups.Count),removed.Group);
+            foreach(string key in removed.Keys)
+            {
+                var entry=copy.entries.Find(e=>e.Key==key && e.Group==DefaultGroup);
+                if(entry!=null) entry.Group=removed.Group.Id;
+            }
+        });
     }
     internal void Move(string key,string group,string beforeKey=null)
     {

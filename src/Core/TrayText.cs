@@ -25,6 +25,9 @@ internal enum TextKey
     PartialRegistration,
     Collected,
     Available,
+    RememberedOffline,
+    ForgetAutoCollect,
+    SelectionNowOnline,
     Inspecting,
     InspectFailed,
     RegistrationMissing,
@@ -145,6 +148,8 @@ internal enum TextKey
     DropInGroup,
     ExplainIcon,
     DefaultSize,
+    MinimizeWindow,
+    CloseWindow,
 }
 
 internal static class TrayText
@@ -186,6 +191,9 @@ internal static class TrayText
             case TextKey.PartialRegistration: return useEnglish ? "TrayBox found only part of this icon's registration data." : "TrayBox 已取得此图标的部分注册信息。";
             case TextKey.Collected: return useEnglish ? "Collected" : "已收纳";
             case TextKey.Available: return useEnglish ? "Available" : "可收纳";
+            case TextKey.RememberedOffline: return useEnglish ? "Remembered · icon offline" : "已记住 · 图标当前离线";
+            case TextKey.ForgetAutoCollect: return useEnglish ? "Stop collecting" : "取消自动收纳";
+            case TextKey.SelectionNowOnline: return useEnglish ? "The icon list changed. Check its current status." : "图标列表已更新，请查看当前状态";
             case TextKey.Inspecting: return useEnglish ? "Checking the Windows notification area…" : "正在检查 Windows 通知区域…";
             case TextKey.InspectFailed: return useEnglish ? "Couldn't check the Windows notification area. Refresh to try again." : "无法检查 Windows 通知区域，可稍后刷新重试。";
             case TextKey.RegistrationMissing: return useEnglish ? "TrayBox hasn't received this icon's registration data" : "尚未捕获此图标的应用注册信息";
@@ -306,6 +314,8 @@ internal static class TrayText
             case TextKey.DropInGroup: return useEnglish ? "Drop in “{0}”" : "放到「{0}」";
             case TextKey.ExplainIcon: return useEnglish ? "Why {0} is unavailable" : "查看 {0} 无法收纳的原因";
             case TextKey.DefaultSize: return useEnglish ? "{0} (default)" : "{0}（默认）";
+            case TextKey.MinimizeWindow: return useEnglish ? "Minimize" : "最小化";
+            case TextKey.CloseWindow: return useEnglish ? "Close" : "关闭";
             default: throw new ArgumentOutOfRangeException("key");
         }
     }

@@ -26,6 +26,7 @@ internal sealed class DragPreviewWindow : IDisposable
     private DispatcherTimer timer;
     private Wpf.Window surface;
     private IntPtr handle,monitor;
+    private Controls.Border capsule;
     private Controls.StackPanel content;
     private Controls.Image image;
     private Controls.TextBlock caption;
@@ -36,6 +37,11 @@ internal sealed class DragPreviewWindow : IDisposable
 
     internal void Start(TrayItem item,int iconSize)
     {
+        Start(item,iconSize,true);
+    }
+
+    internal void Start(TrayItem item,int iconSize,bool dark)
+    {
         Media.Imaging.BitmapSource bitmap=null;
         if(item.Image!=null)
         {
@@ -43,15 +49,18 @@ internal sealed class DragPreviewWindow : IDisposable
                 Wpf.Int32Rect.Empty,Media.Imaging.BitmapSizeOptions.FromEmptyOptions());
             bitmap.Freeze();
         }
-        var name=String.IsNullOrWhiteSpace(item.Tip) ? TextFor(TextKey.Application) : item.Tip.Replace('\n',' ').Replace('\r',' ').Trim();
+        var name=item.Label(TextFor(TextKey.Application));
         RunOnWindowThread(() =>
         {
             CreateSurface();
+            ApplyAppearance(dark);
             image.Source=bitmap;
             image.Width=image.Height=iconSize;
             caption.Text=name;
             lastCursor=null;
             monitor=IntPtr.Zero;
+            // Re-measure now so a shorter or longer name cannot reuse the previous capsule size.
+            content.Measure(new Wpf.Size(double.PositiveInfinity,double.PositiveInfinity));
             Follow();
             timer.Start();
         });
@@ -94,27 +103,66 @@ internal sealed class DragPreviewWindow : IDisposable
     private void CreateSurface()
     {
         if(surface!=null) return;
-        image=new Controls.Image { Width=24, Height=24, HorizontalAlignment=Wpf.HorizontalAlignment.Center };
+        image=new Controls.Image { Width=24, Height=24, VerticalAlignment=Wpf.VerticalAlignment.Center };
         Media.RenderOptions.SetBitmapScalingMode(image,Media.BitmapScalingMode.HighQuality);
         caption=new Controls.TextBlock
         {
-            FontFamily=new Media.FontFamily("Segoe UI"), FontSize=12, Margin=new Wpf.Thickness(4,3,4,3),
-            Foreground=Media.Brushes.White, MaxWidth=152, TextTrimming=Wpf.TextTrimming.CharacterEllipsis,
-            TextAlignment=Wpf.TextAlignment.Center,
-            Effect=new Media.Effects.DropShadowEffect { BlurRadius=4, ShadowDepth=1, Opacity=1 }
+            FontFamily=new Media.FontFamily("Segoe UI"), FontSize=12, FontWeight=Wpf.FontWeights.Medium,
+            Margin=new Wpf.Thickness(6,0,0,0), MaxWidth=160, TextTrimming=Wpf.TextTrimming.CharacterEllipsis,
+            TextWrapping=Wpf.TextWrapping.NoWrap, VerticalAlignment=Wpf.VerticalAlignment.Center
         };
-        content=new Controls.StackPanel { MinWidth=32 };
+        content=new Controls.StackPanel
+        {
+            Orientation=Controls.Orientation.Horizontal, HorizontalAlignment=Wpf.HorizontalAlignment.Center,
+            VerticalAlignment=Wpf.VerticalAlignment.Center
+        };
         content.Children.Add(image);
         content.Children.Add(caption);
+        capsule=new Controls.Border
+        {
+            CornerRadius=new Wpf.CornerRadius(14), BorderThickness=new Wpf.Thickness(1),
+            Padding=new Wpf.Thickness(10,6,12,6), Margin=new Wpf.Thickness(10,8,10,12),
+            HorizontalAlignment=Wpf.HorizontalAlignment.Center, VerticalAlignment=Wpf.VerticalAlignment.Center,
+            SnapsToDevicePixels=true, UseLayoutRounding=true, Child=content,
+            Effect=new Media.Effects.DropShadowEffect { BlurRadius=14, ShadowDepth=4, Opacity=0.28 }
+        };
         surface=new Wpf.Window
         {
             Title="TrayBox Drag Preview", Background=Media.Brushes.Transparent, AllowsTransparency=true,
             WindowStyle=Wpf.WindowStyle.None, ResizeMode=Wpf.ResizeMode.NoResize, SizeToContent=Wpf.SizeToContent.WidthAndHeight,
-            ShowActivated=false, ShowInTaskbar=false, Topmost=true, Focusable=false, Content=content
+            ShowActivated=false, ShowInTaskbar=false, Topmost=true, Focusable=false, Content=capsule,
+            UseLayoutRounding=true
         };
         handle=new Wpf.Interop.WindowInteropHelper(surface).EnsureHandle();
         const int extendedStyle=-20, transparent=0x20, noActivate=0x08000000;
         SetWindowLongW(handle,extendedStyle,GetWindowLongW(handle,extendedStyle)|transparent|noActivate);
+    }
+
+    private void ApplyAppearance(bool dark)
+    {
+        Media.SolidColorBrush background,border,foreground;
+        if(dark)
+        {
+            background=Solid(0xCC,0x1C,0x1E,0x26);
+            border=Solid(0x38,0xFF,0xFF,0xFF);
+            foreground=Solid(0xFF,0xF5,0xF5,0xF7);
+        }
+        else
+        {
+            background=Solid(0xDC,0xFF,0xFF,0xFF);
+            border=Solid(0x28,0x00,0x00,0x00);
+            foreground=Solid(0xFF,0x17,0x17,0x17);
+        }
+        capsule.Background=background;
+        capsule.BorderBrush=border;
+        caption.Foreground=foreground;
+    }
+
+    private static Media.SolidColorBrush Solid(byte alpha,byte red,byte green,byte blue)
+    {
+        var brush=new Media.SolidColorBrush(Media.Color.FromArgb(alpha,red,green,blue));
+        brush.Freeze();
+        return brush;
     }
 
     private void Follow()
@@ -128,7 +176,10 @@ internal sealed class DragPreviewWindow : IDisposable
             monitor=display;
             double scale=GetDpiForMonitor(display,0,out uint dpi,out _)==0 ? dpi/96.0 : 1;
             content.Measure(new Wpf.Size(double.PositiveInfinity,double.PositiveInfinity));
-            size=new Size((int)Math.Ceiling(content.DesiredSize.Width*scale),(int)Math.Ceiling(content.DesiredSize.Height*scale));
+            capsule.Measure(new Wpf.Size(double.PositiveInfinity,double.PositiveInfinity));
+            size=new Size(
+                (int)Math.Ceiling((capsule.DesiredSize.Width+capsule.Margin.Left+capsule.Margin.Right)*scale),
+                (int)Math.Ceiling((capsule.DesiredSize.Height+capsule.Margin.Top+capsule.Margin.Bottom)*scale));
             offset=(int)Math.Round(16*scale);
             screen=System.Windows.Forms.Screen.FromPoint(cursor).Bounds;
         }
