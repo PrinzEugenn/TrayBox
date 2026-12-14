@@ -152,7 +152,7 @@ internal sealed class TrayEngine : IDisposable
         recoveryPath = recoveryFile;
         selectionPath = selectionFile;
         LoadSelections();
-        realTray = FindRealTray();
+        realTray = WaitForRealTray(TimeSpan.FromSeconds(10));
         if (realTray == IntPtr.Zero) throw new InvalidOperationException(TrayText.TextFor(TextKey.TaskbarNotFound));
         proc = HandleMessage;
         reconcileMessage = RegisterWindowMessageW("TrayBox.ReconcileCollectedIcons");
@@ -196,6 +196,20 @@ internal sealed class TrayEngine : IDisposable
     {
         if (selectionPath != null && File.Exists(selectionPath))
             foreach (var line in File.ReadAllLines(selectionPath)) if (line.Length > 0) selections.Add(line);
+    }
+
+    internal static IntPtr WaitForRealTray(TimeSpan timeout)
+    {
+        IntPtr tray = FindRealTray();
+        if (tray != IntPtr.Zero) return tray;
+        var deadline = DateTime.UtcNow + timeout;
+        while (DateTime.UtcNow < deadline)
+        {
+            System.Threading.Thread.Sleep(200);
+            tray = FindRealTray();
+            if (tray != IntPtr.Zero) return tray;
+        }
+        return IntPtr.Zero;
     }
 
     private static IntPtr FindRealTray()

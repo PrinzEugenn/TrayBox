@@ -25,6 +25,8 @@ internal sealed class TrayHost : IDisposable
         string dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "TrayBox");
         Directory.CreateDirectory(dir);
         profileDir = dir;
+        Startup.RepairStalePathIfNeeded();
+        TrayEngine.WaitForRealTray(TimeSpan.FromSeconds(10));
         string appearancePath = Path.Combine(dir,"appearance.ini");
         var appearance = AppearanceSettings.LoadFrom(appearancePath);
         TrayText.Use(appearance.Language);
@@ -46,6 +48,7 @@ internal sealed class TrayHost : IDisposable
         refresh.Tick += delegate {
             refresh.Stop();
             engine.Refresh();
+            panel.WarmUpDragPreview();
             EnsureQuickMenu().WarmUp(panel.CurrentTheme, panel.AcrylicEnabled, panel.BackdropOpacity, panel.HighContrastEnabled, panel.AnimationsEnabled);
         };
         refresh.Start();

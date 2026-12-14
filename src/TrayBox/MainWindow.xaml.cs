@@ -25,11 +25,7 @@ public sealed partial class MainWindow : Microsoft.UI.Xaml.Window, IDisposable
     [StructLayout(LayoutKind.Sequential)] private struct NativeInput { public uint Type; public NativeInputUnion Data; }
 
     private static readonly IntPtr CancelDragMarker = new IntPtr(0x54524258);
-    private delegate IntPtr MouseProc(int code, IntPtr message, IntPtr data);
 
-    [DllImport("user32.dll", SetLastError = true)] private static extern IntPtr SetWindowsHookEx(int id, MouseProc proc, IntPtr module, uint threadId);
-    [DllImport("user32.dll", SetLastError = true)] private static extern bool UnhookWindowsHookEx(IntPtr hook);
-    [DllImport("user32.dll")] private static extern IntPtr CallNextHookEx(IntPtr hook, int code, IntPtr message, IntPtr data);
     [DllImport("user32.dll")] private static extern bool GetWindowRect(IntPtr hwnd, out NativeRect rect);
     [DllImport("user32.dll")] private static extern IntPtr WindowFromPoint(Point point);
     [DllImport("user32.dll")] private static extern bool ScreenToClient(IntPtr window, ref Point point);
@@ -44,7 +40,6 @@ public sealed partial class MainWindow : Microsoft.UI.Xaml.Window, IDisposable
     [DllImport("user32.dll", SetLastError = true)] private static extern uint SendInput(uint count, NativeInput[] inputs, int size);
     [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)] private static extern IntPtr LoadImageW(IntPtr hInst, string name, uint type, int cx, int cy, uint load);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern IntPtr SendMessageW(IntPtr hwnd, uint msg, IntPtr wParam, IntPtr lParam);
-    [DllImport("user32.dll")] private static extern bool ReleaseCapture();
     [DllImport("user32.dll", EntryPoint = "SetClassLongPtrW", SetLastError = true)] private static extern IntPtr SetClassLongPtrW(IntPtr hwnd, int index, IntPtr newLong);
     [DllImport("user32.dll")] private static extern int GetSystemMetrics(int index);
     [DllImport("user32.dll")] private static extern int GetSystemMetricsForDpi(int index, uint dpi);
@@ -75,12 +70,17 @@ public sealed partial class MainWindow : Microsoft.UI.Xaml.Window, IDisposable
     private readonly Dictionary<string, int> targetedAttempts = new Dictionary<string, int>(StringComparer.Ordinal);
     private readonly Dictionary<string, DateTime> targetedNameRetry = new Dictionary<string, DateTime>(StringComparer.OrdinalIgnoreCase);
 
-    private readonly MouseProc mouseProc;
+    private readonly GlobalMouseHookLoop mouseHook;
     private readonly Microsoft.UI.Dispatching.DispatcherQueueTimer boundsTimer;
     private readonly DragPreviewWindow dragPreview = new DragPreviewWindow();
     private readonly Microsoft.UI.Dispatching.DispatcherQueueTimer previewTimer;
-    private IntPtr hook;
-    private bool showing, tracking, dragCancelled, navigating, managing, itemPressed, disposed;
+    private readonly Microsoft.UI.Dispatching.DispatcherQueueTimer windowDragTimer;
+    private bool showing, tracking, dragCancelled, navigating, managing, itemPressed, windowDragging, disposed;
+    private int activeWindowDragSeq;
+    private int lastEndedWindowDragSeq;
+    private Point windowDragAnchorCursor;
+    private Point windowDragAnchorPos;
+    private Point windowDragLastPos;
     private TrayItem dragSource;
     private TrayItem dragVisualItem;
     private Point? paintedDragPoint;
@@ -138,6 +138,10 @@ public sealed partial class MainWindow : Microsoft.UI.Xaml.Window, IDisposable
         previewTimer.Interval = TimeSpan.FromMilliseconds(16);
         previewTimer.Tick += delegate { DrawDragFrame(); };
 
+        windowDragTimer = DispatcherQueue.CreateTimer();
+        windowDragTimer.Interval = TimeSpan.FromMilliseconds(8);
+        windowDragTimer.Tick += delegate { UpdateWindowDrag(); };
+
         suspendTimer = DispatcherQueue.CreateTimer();
         suspendTimer.Interval = TimeSpan.FromSeconds(10);
         suspendTimer.IsRepeating = false;
@@ -147,12 +151,12 @@ public sealed partial class MainWindow : Microsoft.UI.Xaml.Window, IDisposable
             if (!showing && !disposed) _ = TrySuspendWebViewAsync();
         };
 
-        mouseProc = OnMouse;
+        mouseHook = new GlobalMouseHookLoop(OnMouse, () => DispatcherQueue.TryEnqueue(() => SetStatus(TextFor(TextKey.DragUnavailable))));
         boundsTimer = DispatcherQueue.CreateTimer();
         boundsTimer.Interval = TimeSpan.FromMilliseconds(250);
         boundsTimer.Tick += delegate
         {
-            if (!showing || IsMinimized() || tracking || itemPressed || navigating || groupDragActive) return;
+            if (!showing || IsMinimized() || tracking || itemPressed || navigating || groupDragActive || windowDragging) return;
             RefreshBounds();
             if (DateTime.UtcNow >= nextBoundsInspection) StartBoundsInspection();
         };
@@ -177,6 +181,12 @@ public sealed partial class MainWindow : Microsoft.UI.Xaml.Window, IDisposable
     internal bool AnimationsEnabled => systemUi.AnimationsEnabled;
     internal ElementTheme CurrentTheme => Root.ActualTheme;
 
+    internal void WarmUpDragPreview()
+    {
+        if (disposed) return;
+        dragPreview.WarmUp(Root.ActualTheme == ElementTheme.Dark);
+    }
+
     private static string LayoutKey(TrayItem item) => item.SelectionIdentity ?? item.Key;
 
     private Dictionary<string, TrayItem> BoxItems()
@@ -189,6 +199,11 @@ public sealed partial class MainWindow : Microsoft.UI.Xaml.Window, IDisposable
 
     private bool HandleEscape()
     {
+        if (windowDragging)
+        {
+            EndWindowDrag(activeWindowDragSeq, true);
+            return true;
+        }
         if (CancelIconDrag()) return true;
         if (organizing)
         {
@@ -215,12 +230,12 @@ public sealed partial class MainWindow : Microsoft.UI.Xaml.Window, IDisposable
 
     private void QueueEngineRefresh()
     {
-        if (!engineRefreshPending || engineRefreshQueued || !showing || tracking || itemPressed || groupDragActive) return;
+        if (!engineRefreshPending || engineRefreshQueued || !showing || tracking || itemPressed || groupDragActive || windowDragging) return;
         engineRefreshQueued = true;
         if (!DispatcherQueue.TryEnqueue(() =>
         {
             engineRefreshQueued = false;
-            if (!engineRefreshPending || !showing || tracking || itemPressed || groupDragActive) return;
+            if (!engineRefreshPending || !showing || tracking || itemPressed || groupDragActive || windowDragging) return;
             engineRefreshPending = false;
             if (managing) RenderIconSettings();
             else if (!navigating) PushUiState();
@@ -267,17 +282,19 @@ public sealed partial class MainWindow : Microsoft.UI.Xaml.Window, IDisposable
         Activate();
         boundsTimer.Start();
         StartBoundsInspection();
-        dragPreview.RunOnWindowThread(() =>
-        {
-            if (hook == IntPtr.Zero) hook = SetWindowsHookEx(14, mouseProc, IntPtr.Zero, 0);
-            if (hook == IntPtr.Zero) DispatcherQueue.TryEnqueue(() => SetStatus(TextFor(TextKey.DragUnavailable)));
-        });
+        mouseHook.Install();
+        dragPreview.WarmUp(Root.ActualTheme == ElementTheme.Dark);
     }
 
 
     private void Hide()
     {
         if (!showing) return;
+        if (windowDragging)
+        {
+            windowDragging = false;
+            windowDragTimer.Stop();
+        }
         SaveViewSize();
         showing = false;
         tracking = false;
@@ -295,12 +312,7 @@ public sealed partial class MainWindow : Microsoft.UI.Xaml.Window, IDisposable
         pressedItem = null;
         itemReleasePoint = null;
         boundsTimer.Stop();
-        dragPreview.RunOnWindowThread(() =>
-        {
-            if (hook == IntPtr.Zero) return;
-            UnhookWindowsHookEx(hook);
-            hook = IntPtr.Zero;
-        });
+        mouseHook.Uninstall();
         AppWindow.Hide();
         suspendTimer.Stop();
         suspendTimer.Start();
@@ -458,13 +470,17 @@ public sealed partial class MainWindow : Microsoft.UI.Xaml.Window, IDisposable
             else
                 DispatcherQueue.TryEnqueue(() => ProcessGlobalButton(msg, new Point(data.X, data.Y)));
         }
-        return CallNextHookEx(hook, code, wparam, lparam);
+        return GlobalMouseHookLoop.Next(mouseHook.Handle, code, wparam, lparam);
     }
 
     private void ProcessGlobalButton(uint message, Point point)
     {
         if (!showing || IsMinimized()) return;
         Trace("global " + message.ToString("X") + " pressed=" + itemPressed);
+        if (windowDragging && message == 0x202)
+        {
+            EndWindowDrag(activeWindowDragSeq, false);
+        }
         if (itemPressed && (message == 0x202 && !pressedRight || message == 0x205 && pressedRight))
         {
             itemReleasePoint = point;
@@ -762,7 +778,7 @@ public sealed partial class MainWindow : Microsoft.UI.Xaml.Window, IDisposable
                 }
                 foreach (var name in names) targetedNameRetry[name] = DateTime.UtcNow.AddSeconds(30);
                 foreach (var note in identityNotes) discoveryNotes[note.Key] = note.Value;
-                if (tracking || itemPressed || IsMinimized() || TrayEngine.AnyMouseButtonDown())
+                if (tracking || itemPressed || windowDragging || IsMinimized() || TrayEngine.AnyMouseButtonDown())
                 {
                     foreach (var name in names) targetedNameRetry[name] = DateTime.UtcNow.AddSeconds(1);
                     return;
@@ -969,19 +985,66 @@ public sealed partial class MainWindow : Microsoft.UI.Xaml.Window, IDisposable
         }
     }
 
-    private void BeginWindowDrag()
+    private void BeginWindowDrag(int seq)
     {
-        if (disposed || tracking || itemPressed || groupDragActive) return;
-        DispatcherQueue.TryEnqueue(delegate
-        {
-            if (disposed || tracking || itemPressed || groupDragActive) return;
-            if ((GetAsyncKeyState(0x01) & 0x8000) == 0) return;
-            var cursor = System.Windows.Forms.Cursor.Position;
-            IntPtr lParam = new IntPtr(((cursor.Y & 0xFFFF) << 16) | (cursor.X & 0xFFFF));
-            ReleaseCapture();
-            SendMessageW(hwnd, 0x00A1, new IntPtr(2), lParam);
-        });
+        if (disposed || !showing || IsMinimized() || tracking || itemPressed || groupDragActive) return;
+        if (seq > 0 && seq <= lastEndedWindowDragSeq) return;
+        if ((GetAsyncKeyState(0x01) & 0x8000) == 0) return;
+
+        var cursor = System.Windows.Forms.Cursor.Position;
+        var pos = AppWindow.Position;
+        windowDragging = true;
+        activeWindowDragSeq = seq;
+        windowDragAnchorCursor = cursor;
+        windowDragAnchorPos = new Point(pos.X, pos.Y);
+        windowDragLastPos = windowDragAnchorPos;
+        if (!windowDragTimer.IsRunning) windowDragTimer.Start();
     }
+
+    private void UpdateWindowDrag()
+    {
+        if (!windowDragging)
+        {
+            windowDragTimer.Stop();
+            return;
+        }
+        if (disposed || !showing || IsMinimized() || (GetAsyncKeyState(0x01) & 0x8000) == 0)
+        {
+            EndWindowDrag(activeWindowDragSeq, false);
+            return;
+        }
+        if ((GetAsyncKeyState(0x1B) & 0x8000) != 0)
+        {
+            EndWindowDrag(activeWindowDragSeq, true);
+            return;
+        }
+
+        var cursor = System.Windows.Forms.Cursor.Position;
+        int nextX = windowDragAnchorPos.X + (cursor.X - windowDragAnchorCursor.X);
+        int nextY = windowDragAnchorPos.Y + (cursor.Y - windowDragAnchorCursor.Y);
+        if (nextX != windowDragLastPos.X || nextY != windowDragLastPos.Y)
+        {
+            windowDragLastPos = new Point(nextX, nextY);
+            AppWindow.Move(new PointInt32(nextX, nextY));
+        }
+    }
+
+    private void EndWindowDrag(int seq, bool cancel)
+    {
+        if (seq > lastEndedWindowDragSeq) lastEndedWindowDragSeq = seq;
+        if (!windowDragging) return;
+        if (seq > 0 && activeWindowDragSeq > 0 && seq < activeWindowDragSeq) return;
+
+        windowDragging = false;
+        windowDragTimer.Stop();
+        if (!disposed && showing)
+        {
+            if (cancel) AppWindow.Move(new PointInt32(windowDragAnchorPos.X, windowDragAnchorPos.Y));
+            else SaveViewSize();
+        }
+        QueueEngineRefresh();
+    }
+
 
     private void MinimizeWindow()
     {
@@ -999,7 +1062,9 @@ public sealed partial class MainWindow : Microsoft.UI.Xaml.Window, IDisposable
         if (disposed) return;
         Hide();
         suspendTimer.Stop();
+        windowDragTimer.Stop();
         EndDragVisual();
+        mouseHook.Dispose();
         dragPreview.Dispose();
         disposed = true;
         engine.Changed -= EngineChanged;

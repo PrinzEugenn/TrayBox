@@ -27,14 +27,62 @@ function headingFor(view: PanelView, texts: TextsDto): { title: string; subtitle
   }
 }
 
+const WINDOW_DRAG_THRESHOLD_PX = 4
+let windowDragSeq = 0
+let activeDragCleanup: (() => void) | null = null
+
 function handleDragPointerDown(e: PointerEvent<HTMLElement>) {
-  if (e.button !== 0) return
+  if (e.button !== 0 || !e.isPrimary) return
   const target = e.target as HTMLElement | null
   if (target?.closest('button, a, input, select, textarea, [role="button"], [data-no-drag]')) {
     return
   }
-  e.preventDefault()
-  sendToHost({ type: 'windowDragStart' })
+
+  activeDragCleanup?.()
+
+  const pointerId = e.pointerId
+  const startX = e.clientX
+  const startY = e.clientY
+  const seq = ++windowDragSeq
+  let started = false
+
+  const finish = () => {
+    window.removeEventListener('pointermove', onMove, true)
+    window.removeEventListener('pointerup', onUp, true)
+    window.removeEventListener('pointercancel', onUp, true)
+    window.removeEventListener('blur', finish)
+    if (activeDragCleanup === finish) activeDragCleanup = null
+    if (started) {
+      started = false
+      sendToHost({ type: 'windowDragEnd', seq })
+    }
+  }
+
+  const onMove = (ev: globalThis.PointerEvent) => {
+    if (ev.pointerId !== pointerId) return
+    if (ev.pointerType === 'mouse' && (ev.buttons & 1) === 0) {
+      finish()
+      return
+    }
+    if (!started) {
+      if (Math.hypot(ev.clientX - startX, ev.clientY - startY) < WINDOW_DRAG_THRESHOLD_PX) {
+        return
+      }
+      started = true
+      sendToHost({ type: 'windowDragStart', seq })
+    }
+  }
+
+  const onUp = (ev: globalThis.PointerEvent) => {
+    if (ev.pointerId !== pointerId) return
+    finish()
+  }
+
+  activeDragCleanup = finish
+  window.addEventListener('pointermove', onMove, true)
+  window.addEventListener('pointerup', onUp, true)
+  window.addEventListener('pointercancel', onUp, true)
+  window.addEventListener('blur', finish)
 }
 
 function TrafficLights({
@@ -143,6 +191,8 @@ function TrafficLights({
 export function TopBar({ snapshot }: { snapshot: MainStateSnapshot }) {
   const { view, organizing, texts, appearance } = snapshot
   const { title, subtitle } = headingFor(view, texts)
+
+  useEffect(() => () => { activeDragCleanup?.() }, [])
 
   return (
     <div className="flex flex-col gap-2 select-none">

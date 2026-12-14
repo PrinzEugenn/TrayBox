@@ -228,7 +228,8 @@ export type UiToHostMessage =
   | { type: 'forgetOffline'; key: string }
   | { type: 'refreshIcons' }
   | { type: 'escapePressed' }
-  | { type: 'windowDragStart' }
+  | { type: 'windowDragStart'; seq: number }
+  | { type: 'windowDragEnd'; seq: number }
   | { type: 'windowMinimize' }
   | { type: 'windowClose' }
   | { type: 'quickMenuAction'; action: 'open' | 'settings' | 'refresh' | 'exit' }

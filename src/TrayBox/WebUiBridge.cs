@@ -295,8 +295,18 @@ public sealed partial class MainWindow
                     break;
 
                 case "windowDragStart":
-                    BeginWindowDrag();
-                    break;
+                    {
+                        int seq = root.TryGetProperty("seq", out var sp) && sp.ValueKind == JsonValueKind.Number ? sp.GetInt32() : 0;
+                        BeginWindowDrag(seq);
+                        break;
+                    }
+
+                case "windowDragEnd":
+                    {
+                        int seq = root.TryGetProperty("seq", out var sp) && sp.ValueKind == JsonValueKind.Number ? sp.GetInt32() : 0;
+                        EndWindowDrag(seq, false);
+                        break;
+                    }
 
                 case "windowMinimize":
                     MinimizeWindow();
