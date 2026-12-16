@@ -151,7 +151,7 @@ export default function App() {
   return (
     <div
       style={surfaceStyle}
-      className="flex h-full w-full flex-col gap-3.5 overflow-hidden px-5 pt-2.5 pb-4 text-neutral-900 dark:text-neutral-100"
+      className="flex h-full w-full flex-col gap-3.5 overflow-hidden px-5 pt-3.5 pb-4 text-neutral-900 dark:text-neutral-100"
     >
       <TopBar snapshot={snapshot} />
 
@@ -193,7 +193,9 @@ export default function App() {
       <StatusUndoBar
         status={effectiveStatus}
         canUndo={snapshot.canUndo}
-        undoText={snapshot.texts.undo}
+        showBoxTools={view === 'Box'}
+        organizing={snapshot.organizing}
+        texts={snapshot.texts}
       />
     </div>
   )
