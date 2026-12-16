@@ -14,12 +14,12 @@
 
 ### 下载
 
-适用于 **Windows 11 x64**。从 [发布页](https://github.com/PrinzEugenn/TrayBox/releases/tag/v0.23.1) 下载 ZIP，完整解压后运行 `TrayBox.exe`。程序静默启动，点通知区域的 TrayBox 图标打开收纳盒。
+适用于 **Windows 11 x64**。从 [发布页](https://github.com/PrinzEugenn/TrayBox/releases/tag/v0.23.2) 下载 ZIP，完整解压后运行 `TrayBox.exe`。程序静默启动，点通知区域的 TrayBox 图标打开收纳盒。
 
 | 下载 | 运行要求 |
 | --- | --- |
-| `TrayBox-0.23.1-win-x64-portable.zip` | 自带运行库，解压即用 |
-| `TrayBox-0.23.1-win-x64-compact.zip` | 已安装 [.NET 10 Desktop Runtime x64](https://dotnet.microsoft.com/en-us/download/dotnet/10.0) |
+| `TrayBox-0.23.2-win-x64-portable.zip` | 自带运行库，解压即用 |
+| `TrayBox-0.23.2-win-x64-compact.zip` | 已安装 [.NET 10 Desktop Runtime x64](https://dotnet.microsoft.com/en-us/download/dotnet/10.0) |
 
 ### 使用
 
@@ -39,12 +39,12 @@
 
 ### Download
 
-For **Windows 11 x64**. Download a ZIP from the [release page](https://github.com/PrinzEugenn/TrayBox/releases/tag/v0.23.1), extract the full folder, and run `TrayBox.exe`. Click its notification-area icon to open the box.
+For **Windows 11 x64**. Download a ZIP from the [release page](https://github.com/PrinzEugenn/TrayBox/releases/tag/v0.23.2), extract the full folder, and run `TrayBox.exe`. Click its notification-area icon to open the box.
 
 | Download | Requirements |
 | --- | --- |
-| `TrayBox-0.23.1-win-x64-portable.zip` | Includes the runtimes |
-| `TrayBox-0.23.1-win-x64-compact.zip` | Requires [.NET 10 Desktop Runtime x64](https://dotnet.microsoft.com/en-us/download/dotnet/10.0) |
+| `TrayBox-0.23.2-win-x64-portable.zip` | Includes the runtimes |
+| `TrayBox-0.23.2-win-x64-compact.zip` | Requires [.NET 10 Desktop Runtime x64](https://dotnet.microsoft.com/en-us/download/dotnet/10.0) |
 
 ### Use
 
