@@ -394,7 +394,8 @@ internal sealed class UiSnapshotBuilder
         var updates = new Dictionary<string, object>(StringComparer.Ordinal);
         foreach (TrayItem item in EnumerateItems(input))
         {
-            if (item == null || String.IsNullOrEmpty(item.Key) || item.Image == null) continue;
+            if (item == null || String.IsNullOrEmpty(item.Key)) continue;
+            if (item.Image == null) { iconVersions.Remove(item.Key); continue; }
 
             ulong fingerprint = item.ImageFingerprint != 0
                 ? item.ImageFingerprint
@@ -405,9 +406,9 @@ internal sealed class UiSnapshotBuilder
             if (cachedHit && cached.Fingerprint == fingerprint) continue;
 
             string url = TryEncodeIcon(item.Image);
-            // A broken HICON must not take down the whole frame. Leave it
-            // uncached so a later handle/fingerprint can be retried.
-            if (url == null) continue;
+            // A broken HICON must not take down the whole frame. Clear any
+            // stale cache entry so a later handle/fingerprint can be retried.
+            if (url == null) { iconVersions.Remove(item.Key); continue; }
 
             int version = cachedHit ? cached.Version + 1 : 1;
             iconVersions[item.Key] = (fingerprint, version);

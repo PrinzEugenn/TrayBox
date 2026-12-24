@@ -66,6 +66,15 @@ internal sealed class GlobalMouseHookLoop : IDisposable
 
     internal IntPtr Handle => hook;
 
+    internal void WarmUp()
+    {
+        lock (gate)
+        {
+            if (disposed) return;
+            EnsureThreadStarted();
+        }
+    }
+
     internal void Install()
     {
         lock (gate)
@@ -88,10 +97,13 @@ internal sealed class GlobalMouseHookLoop : IDisposable
     private void EnsureThreadStarted()
     {
         if (thread != null) return;
+        // Pre-JIT the hook callback so the first OS mouse event never stalls on JIT compilation.
+        System.Runtime.CompilerServices.RuntimeHelpers.PrepareDelegate(callback);
         using var ready = new ManualResetEventSlim(false);
         thread = new Thread(() => Run(ready))
         {
             IsBackground = true,
+            Priority = ThreadPriority.Highest,
             Name = "TrayBox mouse hook"
         };
         thread.Start();

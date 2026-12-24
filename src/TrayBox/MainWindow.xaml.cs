@@ -44,6 +44,17 @@ public sealed partial class MainWindow : Microsoft.UI.Xaml.Window, IDisposable
     [DllImport("user32.dll")] private static extern int GetSystemMetrics(int index);
     [DllImport("user32.dll")] private static extern int GetSystemMetricsForDpi(int index, uint dpi);
     [DllImport("user32.dll", SetLastError = true)] private static extern bool DestroyIcon(IntPtr hIcon);
+    [DllImport("user32.dll")] private static extern bool IsIconic(IntPtr hwnd);
+    [DllImport("user32.dll")] private static extern bool ShowWindow(IntPtr hwnd, int nCmdShow);
+    [DllImport("user32.dll")] private static extern bool BringWindowToTop(IntPtr hwnd);
+    [DllImport("user32.dll")] private static extern bool SetForegroundWindow(IntPtr hwnd);
+    [DllImport("user32.dll", SetLastError = true)] private static extern bool SetWindowPos(IntPtr hwnd, IntPtr insertAfter, int x, int y, int cx, int cy, uint flags);
+    private const int SW_RESTORE = 9;
+    private static readonly IntPtr HWND_TOPMOST = new IntPtr(-1);
+    private static readonly IntPtr HWND_NOTOPMOST = new IntPtr(-2);
+    private const uint SWP_NOSIZE = 0x0001;
+    private const uint SWP_NOMOVE = 0x0002;
+    private const uint SWP_SHOWWINDOW = 0x0040;
 
     private readonly TrayEngine engine;
     private readonly string appearancePath;
@@ -71,6 +82,7 @@ public sealed partial class MainWindow : Microsoft.UI.Xaml.Window, IDisposable
     private readonly Dictionary<string, DateTime> targetedNameRetry = new Dictionary<string, DateTime>(StringComparer.OrdinalIgnoreCase);
 
     private readonly GlobalMouseHookLoop mouseHook;
+    private readonly Microsoft.UI.Dispatching.DispatcherQueueTimer openDeferTimer;
     private readonly Microsoft.UI.Dispatching.DispatcherQueueTimer boundsTimer;
     private readonly DragPreviewWindow dragPreview = new DragPreviewWindow();
     private readonly Microsoft.UI.Dispatching.DispatcherQueueTimer previewTimer;
@@ -143,7 +155,7 @@ public sealed partial class MainWindow : Microsoft.UI.Xaml.Window, IDisposable
         windowDragTimer.Tick += delegate { UpdateWindowDrag(); };
 
         suspendTimer = DispatcherQueue.CreateTimer();
-        suspendTimer.Interval = TimeSpan.FromSeconds(10);
+        suspendTimer.Interval = TimeSpan.FromMinutes(5);
         suspendTimer.IsRepeating = false;
         suspendTimer.Tick += delegate
         {
@@ -152,6 +164,18 @@ public sealed partial class MainWindow : Microsoft.UI.Xaml.Window, IDisposable
         };
 
         mouseHook = new GlobalMouseHookLoop(OnMouse, () => DispatcherQueue.TryEnqueue(() => SetStatus(TextFor(TextKey.DragUnavailable))));
+        openDeferTimer = DispatcherQueue.CreateTimer();
+        openDeferTimer.Interval = TimeSpan.FromMilliseconds(150);
+        openDeferTimer.IsRepeating = false;
+        openDeferTimer.Tick += delegate
+        {
+            openDeferTimer.Stop();
+            if (disposed || !showing) return;
+            mouseHook.Install();
+            RefreshBounds();
+            StartBoundsInspection();
+            boundsTimer.Start();
+        };
         boundsTimer = DispatcherQueue.CreateTimer();
         boundsTimer.Interval = TimeSpan.FromMilliseconds(250);
         boundsTimer.Tick += delegate
@@ -184,6 +208,7 @@ public sealed partial class MainWindow : Microsoft.UI.Xaml.Window, IDisposable
     internal void WarmUpDragPreview()
     {
         if (disposed) return;
+        mouseHook.WarmUp();
         dragPreview.WarmUp(Root.ActualTheme == ElementTheme.Dark);
     }
 
@@ -255,12 +280,9 @@ public sealed partial class MainWindow : Microsoft.UI.Xaml.Window, IDisposable
 
         if (showing)
         {
-            var currentPresenter = AppWindow.Presenter as OverlappedPresenter;
-            if (currentPresenter != null && currentPresenter.State == OverlappedPresenterState.Minimized)
-                currentPresenter.Restore();
+            EnsureRestoredBeforeMove();
             if (settings) ManageClicked(this, null); else Render();
-            AppWindow.Show();
-            Activate();
+            BringPanelToFront();
             return;
         }
 
@@ -268,8 +290,8 @@ public sealed partial class MainWindow : Microsoft.UI.Xaml.Window, IDisposable
         view = PanelView.Box;
         boundsGeneration++;
         if (settings) ManageClicked(this, null); else Render();
-        RefreshBounds();
 
+        EnsureRestoredBeforeMove();
         int dpi = (int)GetDpiForWindow(hwnd); if (dpi < 96) dpi = 96;
         int width = sizes.BoxWidth * dpi / 96, height = sizes.BoxHeight * dpi / 96;
         var target = sizes.HasPosition ? new Point(sizes.X, sizes.Y) : point;
@@ -278,12 +300,38 @@ public sealed partial class MainWindow : Microsoft.UI.Xaml.Window, IDisposable
         height = Math.Min(height, area.Height);
         var position = WindowSizes.Place(area, width, height, sizes.HasPosition ? new Point?(new Point(sizes.X, sizes.Y)) : null);
         AppWindow.MoveAndResize(new RectInt32(position.X, position.Y, width, height));
-        AppWindow.Show();
-        Activate();
-        boundsTimer.Start();
-        StartBoundsInspection();
-        mouseHook.Install();
+        BringPanelToFront();
+        // Defer WH_MOUSE_LL install, Shell_NotifyIconGetRect RPCs, and Shell_TrayWnd UIA
+        // until after the window-show and DWM composition frame settles, preventing cursor stutter.
+        openDeferTimer.Stop();
+        openDeferTimer.Start();
         dragPreview.WarmUp(Root.ActualTheme == ElementTheme.Dark);
+    }
+
+    private void EnsureRestoredBeforeMove()
+    {
+        var presenter = AppWindow.Presenter as OverlappedPresenter;
+        if (IsIconic(hwnd) || (presenter != null && presenter.State == OverlappedPresenterState.Minimized))
+        {
+            ShowWindow(hwnd, SW_RESTORE);
+            if (presenter != null && presenter.State == OverlappedPresenterState.Minimized)
+                presenter.Restore();
+        }
+    }
+
+    private void BringPanelToFront()
+    {
+        EnsureRestoredBeforeMove();
+        AppWindow.Show();
+        if (IsIconic(hwnd)) ShowWindow(hwnd, SW_RESTORE);
+        BringWindowToTop(hwnd);
+        if (!SetForegroundWindow(hwnd))
+        {
+            SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+            SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+            SetForegroundWindow(hwnd);
+        }
+        Activate();
     }
 
 
@@ -311,6 +359,7 @@ public sealed partial class MainWindow : Microsoft.UI.Xaml.Window, IDisposable
         itemDragging = false;
         pressedItem = null;
         itemReleasePoint = null;
+        openDeferTimer.Stop();
         boundsTimer.Stop();
         mouseHook.Uninstall();
         AppWindow.Hide();
@@ -340,7 +389,7 @@ public sealed partial class MainWindow : Microsoft.UI.Xaml.Window, IDisposable
 
     private void StartBoundsInspection()
     {
-        nextBoundsInspection = DateTime.UtcNow.AddSeconds(1);
+        nextBoundsInspection = DateTime.UtcNow.AddSeconds(2);
         if (boundsInspectionRunning) return;
         boundsInspectionRunning = true;
         IntPtr trayWindow = engine.NativeTrayWindow;
@@ -454,7 +503,7 @@ public sealed partial class MainWindow : Microsoft.UI.Xaml.Window, IDisposable
     private bool IsMinimized()
     {
         var presenter = AppWindow.Presenter as OverlappedPresenter;
-        return presenter != null && presenter.State == OverlappedPresenterState.Minimized;
+        return IsIconic(hwnd) || (presenter != null && presenter.State == OverlappedPresenterState.Minimized);
     }
 
     private static int Distance(Point a, Point b) => Math.Abs(a.X - b.X) + Math.Abs(a.Y - b.Y);
@@ -1061,6 +1110,7 @@ public sealed partial class MainWindow : Microsoft.UI.Xaml.Window, IDisposable
     {
         if (disposed) return;
         Hide();
+        openDeferTimer.Stop();
         suspendTimer.Stop();
         windowDragTimer.Stop();
         EndDragVisual();

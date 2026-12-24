@@ -43,4 +43,62 @@ internal static class ProcessAccess
         string path; long created; int level,error;
         return TryRead(pid,out path,out created,out level,out error) ? path : null;
     }
+
+    private static readonly System.Text.RegularExpressions.Regex MsixPackageVersionRegex =
+        new System.Text.RegularExpressions.Regex(@"^([^_]+)_\d+(?:\.\d+){1,3}_([^_]+_[^_]*_[a-z0-9]+)$", System.Text.RegularExpressions.RegexOptions.Compiled);
+    private static readonly System.Text.RegularExpressions.Regex AppVersionDirRegex =
+        new System.Text.RegularExpressions.Regex(@"^app-\d+(?:\.\d+){1,3}(?:-[a-z0-9.]+)?$", System.Text.RegularExpressions.RegexOptions.Compiled);
+    private static readonly System.Text.RegularExpressions.Regex NumericVersionDirRegex =
+        new System.Text.RegularExpressions.Regex(@"^\d+\.\d+\.\d+(?:\.\d+)?$", System.Text.RegularExpressions.RegexOptions.Compiled);
+
+    internal static string NormalizeExecutablePath(string path)
+    {
+        if (String.IsNullOrEmpty(path)) return "";
+        string lower = path.Replace('/', '\\').ToLowerInvariant();
+        string[] parts = lower.Split('\\');
+        if (parts.Length <= 1) return lower;
+        bool changed = false;
+        for (int i = 0; i < parts.Length - 1; i++)
+        {
+            string seg = parts[i];
+            if (seg.Length == 0) continue;
+            if (i > 0 && parts[i - 1] == "windowsapps")
+            {
+                string replaced = MsixPackageVersionRegex.Replace(seg, "$1_{ver}_$2");
+                if (!String.Equals(replaced, seg, StringComparison.Ordinal)) { parts[i] = replaced; changed = true; }
+                continue;
+            }
+            if (AppVersionDirRegex.IsMatch(seg))
+            {
+                parts[i] = "app-{ver}";
+                changed = true;
+            }
+            else if (NumericVersionDirRegex.IsMatch(seg))
+            {
+                parts[i] = "{ver}";
+                changed = true;
+            }
+        }
+        return changed ? String.Join("\\", parts) : lower;
+    }
+
+    internal static string NormalizeSelectionKey(string selection)
+    {
+        if (String.IsNullOrEmpty(selection)) return selection;
+        int slot = selection.IndexOf('~');
+        string rawBase64 = slot < 0 ? selection : selection.Substring(0, slot);
+        string suffix = slot < 0 ? "" : selection.Substring(slot);
+        try
+        {
+            string decoded = Encoding.UTF8.GetString(Convert.FromBase64String(rawBase64));
+            int split = decoded.LastIndexOf('|');
+            if (split <= 0 || split == decoded.Length - 1) return selection;
+            string path = decoded.Substring(0, split);
+            string icon = decoded.Substring(split + 1);
+            string normalizedPath = NormalizeExecutablePath(path);
+            if (String.Equals(normalizedPath, path, StringComparison.Ordinal)) return selection;
+            return Convert.ToBase64String(Encoding.UTF8.GetBytes(normalizedPath + "|" + icon)) + suffix;
+        }
+        catch (FormatException) { return selection; }
+    }
 }

@@ -7,6 +7,7 @@ using System.IO;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Threading;
 using System.Windows.Forms;
 
 internal sealed class TrayItem
@@ -48,10 +49,10 @@ internal sealed class TrayEngine : IDisposable
     private readonly List<TrayItem> visibilityWatch = new List<TrayItem>();
     private int watchIndex;
     private readonly uint reconcileMessage;
+    private readonly uint captureInputMessage;
     private bool reconcilePosted;
     private readonly WndProc proc;
-    private readonly MouseHookProc captureMouseProc;
-    private IntPtr captureMouseHook;
+    private readonly CaptureMouseHookThread captureHookThread;
     private bool refreshPending;
     private bool pendingRefreshCanRetry;
     internal bool DragInProgress;
@@ -156,7 +157,8 @@ internal sealed class TrayEngine : IDisposable
         if (realTray == IntPtr.Zero) throw new InvalidOperationException(TrayText.TextFor(TextKey.TaskbarNotFound));
         proc = HandleMessage;
         reconcileMessage = RegisterWindowMessageW("TrayBox.ReconcileCollectedIcons");
-        captureMouseProc = CaptureMouse;
+        captureInputMessage = RegisterWindowMessageW("TrayBox.CaptureUserInput");
+        captureHookThread = new CaptureMouseHookThread(captureInputMessage);
         var wc = new WndClass { Proc = proc, Class = className, Instance = GetModuleHandleW(null) };
         atom = RegisterClassW(ref wc);
         if (atom == 0) throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
@@ -194,8 +196,16 @@ internal sealed class TrayEngine : IDisposable
     }
     private void LoadSelections()
     {
-        if (selectionPath != null && File.Exists(selectionPath))
-            foreach (var line in File.ReadAllLines(selectionPath)) if (line.Length > 0) selections.Add(line);
+        if (selectionPath == null || !File.Exists(selectionPath)) return;
+        bool changed = false;
+        foreach (var raw in File.ReadAllLines(selectionPath))
+        {
+            if (raw.Length == 0) continue;
+            string normalized = ProcessAccess.NormalizeSelectionKey(raw);
+            if (!String.Equals(normalized, raw, StringComparison.Ordinal)) changed = true;
+            if (!selections.Add(normalized)) changed = true;
+        }
+        if (changed && !TrySaveSelections()) selectionDirty = true;
     }
 
     internal static IntPtr WaitForRealTray(TimeSpan timeout)
@@ -232,24 +242,13 @@ internal sealed class TrayEngine : IDisposable
         {
             window = CreateWindowExW(0x88, className, className, 0, 0, 0, 0, 0, IntPtr.Zero, IntPtr.Zero, GetModuleHandleW(null), IntPtr.Zero);
             if (window == IntPtr.Zero) throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
-            captureMouseHook = SetWindowsHookEx(14, captureMouseProc, IntPtr.Zero, 0);
-            if (captureMouseHook == IntPtr.Zero)
-            {
-                int error = Marshal.GetLastWin32Error();
-                StopCapture();
-                throw new System.ComponentModel.Win32Exception(error);
-            }
+            captureHookThread.Install(window);
         }
         SetWindowPos(window, new IntPtr(-1), 0, 0, 0, 0, SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE);
         captureUntil = DateTime.UtcNow.AddMilliseconds(1600);
         return true;
     }
     internal static bool AnyMouseButtonDown() { return (GetAsyncKeyState(1) & 0x8000) != 0 || (GetAsyncKeyState(2) & 0x8000) != 0 || (GetAsyncKeyState(4) & 0x8000) != 0; }
-    private IntPtr CaptureMouse(int code, IntPtr wParam, IntPtr lParam)
-    {
-        if (code >= 0) OnCaptureUserInput(unchecked((uint)wParam.ToInt64()));
-        return CallNextHookEx(captureMouseHook, code, wParam, lParam);
-    }
     private void OnCaptureUserInput(uint message)
     {
         if (message != 0x201 && message != 0x204 && message != 0x207 && message != 0x20b) return;
@@ -265,9 +264,149 @@ internal sealed class TrayEngine : IDisposable
     {
         retryRefreshUntil = DateTime.MinValue;
         reconcilePosted = false;
-        if (captureMouseHook != IntPtr.Zero) { UnhookWindowsHookEx(captureMouseHook); captureMouseHook = IntPtr.Zero; }
+        if (captureHookThread != null) captureHookThread.Uninstall();
         if (window == IntPtr.Zero) return;
         DestroyWindow(window); window = IntPtr.Zero;
+    }
+
+    // Dedicated zero-UI highest-priority thread for the temporary capture WH_MOUSE_LL hook.
+    // Prevents WM_COPYDATA forwarding, icon decoding, WebView2, or UIA on the UI thread from
+    // ever stalling the OS mouse cursor while capture is active.
+    private sealed class CaptureMouseHookThread : IDisposable
+    {
+        [StructLayout(LayoutKind.Sequential)]
+        private struct NativeMsg
+        {
+            public IntPtr Hwnd;
+            public uint Message;
+            public IntPtr WParam;
+            public IntPtr LParam;
+            public uint Time;
+            public int PtX;
+            public int PtY;
+        }
+
+        private const uint WmQuit = 0x0012;
+        private const uint MsgInstall = 0x8001;
+        private const uint MsgUninstall = 0x8002;
+
+        [DllImport("user32.dll")] private static extern bool PeekMessageW(out NativeMsg msg, IntPtr hwnd, uint min, uint max, uint remove);
+        [DllImport("user32.dll")] private static extern int GetMessageW(out NativeMsg msg, IntPtr hwnd, uint min, uint max);
+        [DllImport("user32.dll")] private static extern bool TranslateMessage(ref NativeMsg msg);
+        [DllImport("user32.dll")] private static extern IntPtr DispatchMessageW(ref NativeMsg msg);
+        [DllImport("user32.dll", SetLastError = true)] private static extern bool PostThreadMessageW(uint threadId, uint msg, IntPtr wParam, IntPtr lParam);
+        [DllImport("kernel32.dll")] private static extern uint GetCurrentThreadId();
+
+        private readonly object gate = new object();
+        private readonly uint inputMessage;
+        private readonly MouseHookProc hookProc;
+        private readonly Thread thread;
+        private uint nativeThreadId;
+        private IntPtr hook;
+        private IntPtr targetWindow;
+        private bool disposed;
+
+        internal CaptureMouseHookThread(uint notifyMessage)
+        {
+            inputMessage = notifyMessage;
+            hookProc = HookCallback;
+            System.Runtime.CompilerServices.RuntimeHelpers.PrepareDelegate(hookProc);
+            using (var ready = new ManualResetEventSlim(false))
+            {
+                thread = new Thread(delegate() { Run(ready); });
+                thread.IsBackground = true;
+                thread.Priority = ThreadPriority.Highest;
+                thread.Name = "TrayBox capture mouse hook";
+                thread.Start();
+                ready.Wait(TimeSpan.FromSeconds(2));
+            }
+        }
+
+        internal void Install(IntPtr hwnd)
+        {
+            lock (gate)
+            {
+                if (disposed || nativeThreadId == 0) return;
+                PostThreadMessageW(nativeThreadId, MsgInstall, hwnd, IntPtr.Zero);
+            }
+        }
+
+        internal void Uninstall()
+        {
+            lock (gate)
+            {
+                if (disposed || nativeThreadId == 0) return;
+                PostThreadMessageW(nativeThreadId, MsgUninstall, IntPtr.Zero, IntPtr.Zero);
+            }
+        }
+
+        private IntPtr HookCallback(int code, IntPtr wParam, IntPtr lParam)
+        {
+            if (code >= 0)
+            {
+                uint msg = unchecked((uint)wParam.ToInt64());
+                if ((msg == 0x201 || msg == 0x204 || msg == 0x207 || msg == 0x20b) && targetWindow != IntPtr.Zero && inputMessage != 0)
+                    PostMessageW(targetWindow, inputMessage, wParam, IntPtr.Zero);
+            }
+            return CallNextHookEx(hook, code, wParam, lParam);
+        }
+
+        private void Run(ManualResetEventSlim ready)
+        {
+            NativeMsg msg;
+            PeekMessageW(out msg, IntPtr.Zero, 0, 0, 0);
+            nativeThreadId = GetCurrentThreadId();
+            ready.Set();
+            try
+            {
+                while (GetMessageW(out msg, IntPtr.Zero, 0, 0) > 0)
+                {
+                    if (msg.Hwnd == IntPtr.Zero && msg.Message == MsgInstall)
+                    {
+                        targetWindow = msg.WParam;
+                        if (hook == IntPtr.Zero)
+                            hook = SetWindowsHookEx(14, hookProc, IntPtr.Zero, 0);
+                        continue;
+                    }
+                    if (msg.Hwnd == IntPtr.Zero && msg.Message == MsgUninstall)
+                    {
+                        targetWindow = IntPtr.Zero;
+                        if (hook != IntPtr.Zero)
+                        {
+                            UnhookWindowsHookEx(hook);
+                            hook = IntPtr.Zero;
+                        }
+                        continue;
+                    }
+                    TranslateMessage(ref msg);
+                    DispatchMessageW(ref msg);
+                }
+            }
+            finally
+            {
+                targetWindow = IntPtr.Zero;
+                if (hook != IntPtr.Zero)
+                {
+                    UnhookWindowsHookEx(hook);
+                    hook = IntPtr.Zero;
+                }
+            }
+        }
+
+        public void Dispose()
+        {
+            lock (gate)
+            {
+                if (disposed) return;
+                disposed = true;
+                if (nativeThreadId != 0)
+                {
+                    PostThreadMessageW(nativeThreadId, MsgUninstall, IntPtr.Zero, IntPtr.Zero);
+                    PostThreadMessageW(nativeThreadId, WmQuit, IntPtr.Zero, IntPtr.Zero);
+                }
+            }
+            if (thread != null) thread.Join(TimeSpan.FromSeconds(1));
+        }
     }
     public void Refresh() { Refresh(true); }
     private void Refresh(bool canRetry)
@@ -460,7 +599,7 @@ internal sealed class TrayEngine : IDisposable
                 {
                     string actual; long created; int level, error;
                     if (process.SessionId != session || !ProcessAccess.TryRead((uint)process.Id, out actual, out created, out level, out error)
-                        || !String.Equals(path, actual, StringComparison.OrdinalIgnoreCase)) continue;
+                        || !String.Equals(path, ProcessAccess.NormalizeExecutablePath(actual), StringComparison.OrdinalIgnoreCase)) continue;
                     DateTime retry;
                     bool tried = ownerRetries.TryGetValue(created, out retry);
                     if (now >= retry)
@@ -605,6 +744,11 @@ internal sealed class TrayEngine : IDisposable
     {
         try
         {
+            if (m == captureInputMessage && captureInputMessage != 0)
+            {
+                if (!disposed) OnCaptureUserInput(unchecked((uint)w.ToInt64()));
+                return IntPtr.Zero;
+            }
             if (m == reconcileMessage && reconcileMessage != 0)
             {
                 if (!reconcilePosted) return IntPtr.Zero;
@@ -865,7 +1009,7 @@ internal sealed class TrayEngine : IDisposable
             uint pid; GetWindowThreadProcessId(item.Window, out pid);
             string path; long created; int integrity;
             if (!ProcessAccess.TryRead(pid,out path,out created,out integrity,out error) || String.IsNullOrEmpty(path)) return null;
-            path=path.ToLowerInvariant();
+            path=ProcessAccess.NormalizeExecutablePath(path);
             string key = path + "|" + (item.Guid != Guid.Empty ? item.Guid.ToString("D") : item.Id.ToString());
             return Convert.ToBase64String(Encoding.UTF8.GetBytes(key));
         }
@@ -1037,6 +1181,7 @@ internal sealed class TrayEngine : IDisposable
         disposed = true;
         topTimer.Stop();
         StopCapture();
+        if (captureHookThread != null) captureHookThread.Dispose();
         foreach (var item in Snapshot()) if (item.Boxed) Hide(item, false);
         if (selectionDirty) TrySaveSelections();
         if (atom != 0) { UnregisterClassW(className, GetModuleHandleW(null)); atom = 0; }

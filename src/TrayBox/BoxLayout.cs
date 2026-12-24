@@ -44,13 +44,23 @@ internal sealed class BoxLayout
                 var cells=line.Split('\t');
                 if(cells.Length!=3 || cells[0]!="G" || cells[1]==DefaultGroup || result.HasGroup(cells[1])) continue;
                 Guid id; if(!Guid.TryParseExact(cells[1],"N",out id)) continue;
-                try { string name=Decode(cells[2]); if(ValidName(name)) result.groups.Add(new BoxGroup { Id=cells[1],Name=name }); } catch(FormatException) { }
+                try { string name=Decode(cells[2]).Trim(); if(ValidName(name)) result.groups.Add(new BoxGroup { Id=cells[1],Name=name }); } catch(FormatException) { }
             }
-            var seen=new HashSet<string>(StringComparer.Ordinal);
+            bool migrated=false;
             foreach(string line in lines) {
                 var cells=line.Split('\t'); if(cells.Length!=3 || cells[0]!="I") continue;
-                try { string key=Decode(cells[1]); if(!String.IsNullOrWhiteSpace(key) && seen.Add(key)) result.entries.Add(new Entry { Key=key,Group=result.HasGroup(cells[2]) ? cells[2] : DefaultGroup }); } catch(FormatException) { }
+                try {
+                    string rawKey=Decode(cells[1]);
+                    if(String.IsNullOrWhiteSpace(rawKey)) continue;
+                    string key=ProcessAccess.NormalizeSelectionKey(rawKey);
+                    if(!String.Equals(key,rawKey,StringComparison.Ordinal)) migrated=true;
+                    string group=result.HasGroup(cells[2]) ? cells[2] : DefaultGroup;
+                    int existing=result.entries.FindIndex(e=>e.Key==key);
+                    if(existing>=0) { result.entries.RemoveAt(existing); migrated=true; }
+                    result.entries.Add(new Entry { Key=key,Group=group });
+                } catch(FormatException) { }
             }
+            if(migrated) { try { result.Save(); } catch(IOException) { } catch(UnauthorizedAccessException) { } }
         } catch(IOException) { } catch(UnauthorizedAccessException) { }
         return result;
     }
@@ -69,8 +79,20 @@ internal sealed class BoxLayout
     }
     internal void RestorePosition(string key,BoxPosition position)
     {
-        if(position.Group!=null) Move(key,position.Group,position.BeforeKey);
+        if(position.Group!=null)
+        {
+            string targetGroup=HasGroup(position.Group) ? position.Group : DefaultGroup;
+            string beforeKey=targetGroup==position.Group ? position.BeforeKey : null;
+            Move(key,targetGroup,beforeKey);
+        }
         else if(entries.Exists(entry=>entry.Key==key)) Commit(copy=>copy.entries.RemoveAll(entry=>entry.Key==key));
+    }
+    internal void Forget(string key)
+    {
+        if(String.IsNullOrWhiteSpace(key)) return;
+        string normalized=ProcessAccess.NormalizeSelectionKey(key);
+        if(entries.Exists(entry=>entry.Key==key || entry.Key==normalized))
+            Commit(copy=>copy.entries.RemoveAll(entry=>entry.Key==key || entry.Key==normalized));
     }
     internal void Remember(IEnumerable<string> keys)
     {

@@ -505,7 +505,14 @@ public sealed partial class MainWindow
                     {
                         string key = root.GetProperty("key").GetString();
                         bool removed = engine.ForgetMissingSelection(key);
-                        if (removed) { lastChange = null; undoCompleted = false; }
+                        if (removed)
+                        {
+                            try { layout.Forget(key); }
+                            catch (IOException) { }
+                            catch (UnauthorizedAccessException) { }
+                            lastChange = null;
+                            undoCompleted = false;
+                        }
                         RenderIconSettings();
                         if (!removed) SetStatus(TextFor(TextKey.SelectionNowOnline));
                         break;
