@@ -47,7 +47,6 @@ internal sealed class TrayEngine : IDisposable
     private readonly System.Windows.Forms.Timer topTimer = new System.Windows.Forms.Timer();
     private readonly Dictionary<TrayItem,DateTime> clickVisibility = new Dictionary<TrayItem,DateTime>();
     private readonly List<TrayItem> visibilityWatch = new List<TrayItem>();
-    private int watchIndex;
     private readonly uint reconcileMessage;
     private readonly uint captureInputMessage;
     private bool reconcilePosted;
@@ -170,6 +169,11 @@ internal sealed class TrayEngine : IDisposable
             {
                 realTray = FindRealTray();
                 nextInventoryCheck = DateTime.MinValue;
+                if (realTray != IntPtr.Zero)
+                {
+                    refreshPending = true;
+                    pendingRefreshCanRetry = true;
+                }
             }
             bool idle = !DragInProgress && !AnyMouseButtonDown();
             if (refreshPending && idle) Refresh(pendingRefreshCanRetry);
@@ -177,7 +181,7 @@ internal sealed class TrayEngine : IDisposable
             bool checkInventory = now >= nextInventoryCheck;
             if (IsWindow(realTray))
             {
-                if (!IsCapturing && (!checkInventory || !idle)) CheckVisibleBoxedIcons();
+                if (!IsCapturing && (!checkInventory || !idle)) CheckVisibleBoxedIcons(now);
                 if (idle)
                 {
                     if (checkInventory) PruneClosedWindows();
@@ -189,6 +193,8 @@ internal sealed class TrayEngine : IDisposable
                     }
                 }
             }
+            int desiredInterval = now < fastWatchUntil ? 60 : 250;
+            if (topTimer.Interval != desiredInterval) topTimer.Interval = desiredInterval;
             if (selectionDirty && TrySaveSelections()) Notify();
         };
         topTimer.Start();
@@ -228,7 +234,7 @@ internal sealed class TrayEngine : IDisposable
         while ((next = FindWindowExW(IntPtr.Zero, next, "Shell_TrayWnd", null)) != IntPtr.Zero)
         {
             uint pid; GetWindowThreadProcessId(next, out pid);
-            try { if (String.Equals(Process.GetProcessById((int)pid).ProcessName, "explorer", StringComparison.OrdinalIgnoreCase)) return next; }
+            try { using (var proc = Process.GetProcessById((int)pid)) { if (String.Equals(proc.ProcessName, "explorer", StringComparison.OrdinalIgnoreCase)) return next; } }
             catch (ArgumentException) { }
             catch (InvalidOperationException) { }
             catch (System.ComponentModel.Win32Exception) { }
@@ -587,34 +593,54 @@ internal sealed class TrayEngine : IDisposable
         var targets = new Dictionary<int,long>();
         int session;
         using (var own = Process.GetCurrentProcess()) session = own.SessionId;
+        var nameSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var pathsByName = new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase);
         foreach (string path in missingOwnerPaths)
         {
             string name;
             try { name = Path.GetFileNameWithoutExtension(path); }
             catch (ArgumentException) { continue; }
             if (String.IsNullOrWhiteSpace(name) || name.Equals("explorer", StringComparison.OrdinalIgnoreCase)) continue;
-            foreach (var process in Process.GetProcessesByName(name)) using (process)
+            nameSet.Add(name);
+            HashSet<string> expectedPaths;
+            if (!pathsByName.TryGetValue(name, out expectedPaths))
             {
+                expectedPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                pathsByName[name] = expectedPaths;
+            }
+            expectedPaths.Add(path);
+        }
+        if (nameSet.Count == 0)
+        {
+            ownerRetries = retries;
+            nextOwnerCheck = now.AddSeconds(ownerCheckSeconds);
+            ownerCheckSeconds = Math.Min(30, ownerCheckSeconds * 2);
+            notifiedOwnersForMissing.IntersectWith(retries.Keys);
+            return;
+        }
+        if (nameSet.Count == 1)
+        {
+            string singleName = null;
+            foreach (string n in nameSet) { singleName = n; break; }
+            HashSet<string> singlePaths = pathsByName[singleName];
+            foreach (var process in Process.GetProcessesByName(singleName)) using (process)
+            {
+                ProcessMissingOwner(process, session, singlePaths, now, retries, targets);
+            }
+        }
+        else
+        {
+            foreach (var process in Process.GetProcesses()) using (process)
+            {
+                HashSet<string> expectedPaths = null;
                 try
                 {
-                    string actual; long created; int level, error;
-                    if (process.SessionId != session || !ProcessAccess.TryRead((uint)process.Id, out actual, out created, out level, out error)
-                        || !String.Equals(path, ProcessAccess.NormalizeExecutablePath(actual), StringComparison.OrdinalIgnoreCase)) continue;
-                    DateTime retry;
-                    bool tried = ownerRetries.TryGetValue(created, out retry);
-                    if (now >= retry)
-                    {
-                        // One refresh can reveal sibling icons. Repeatedly asking
-                        // a healthy owner about an offline sibling rebuilds its
-                        // existing icons every 30 seconds in apps such as Steam.
-                        if (!notifiedOwnersForMissing.Contains(created) || !visibilityWatch.Exists(item => item.OwnerProcessId == (uint)process.Id && item.MissingSince == DateTime.MinValue))
-                            targets[process.Id] = created;
-                        retry = now.AddSeconds(tried ? 30 : 4);
-                    }
-                    retries[created] = retry;
+                    pathsByName.TryGetValue(process.ProcessName, out expectedPaths);
                 }
-                catch (InvalidOperationException) { }
-                catch (System.ComponentModel.Win32Exception) { }
+                catch (InvalidOperationException) { continue; }
+                catch (System.ComponentModel.Win32Exception) { continue; }
+                if (expectedPaths == null) continue;
+                ProcessMissingOwner(process, session, expectedPaths, now, retries, targets);
             }
         }
         ownerRetries = retries;
@@ -625,6 +651,31 @@ internal sealed class TrayEngine : IDisposable
         notifiedOwnersForMissing.IntersectWith(retries.Keys);
         if (targets.Count > 0 && RefreshProcesses(targets.Keys))
             foreach (int pid in DiscoveryNotified) notifiedOwnersForMissing.Add(targets[pid]);
+    }
+
+    private void ProcessMissingOwner(Process process, int session, HashSet<string> expectedPaths, DateTime now,
+        Dictionary<long,DateTime> retries, Dictionary<int,long> targets)
+    {
+        try
+        {
+            string actual; long created; int level, error;
+            if (process.SessionId != session || !ProcessAccess.TryRead((uint)process.Id, out actual, out created, out level, out error)
+                || !expectedPaths.Contains(ProcessAccess.NormalizeExecutablePath(actual))) return;
+            DateTime retry;
+            bool tried = ownerRetries.TryGetValue(created, out retry);
+            if (now >= retry)
+            {
+                // One refresh can reveal sibling icons. Repeatedly asking
+                // a healthy owner about an offline sibling rebuilds its
+                // existing icons every 30 seconds in apps such as Steam.
+                if (!notifiedOwnersForMissing.Contains(created) || !visibilityWatch.Exists(item => item.OwnerProcessId == (uint)process.Id && item.MissingSince == DateTime.MinValue))
+                    targets[process.Id] = created;
+                retry = now.AddSeconds(tried ? 30 : 4);
+            }
+            retries[created] = retry;
+        }
+        catch (InvalidOperationException) { }
+        catch (System.ComponentModel.Win32Exception) { }
     }
 
     internal void ReconcileSelections(DateTime now, bool checkInventory)
@@ -664,18 +715,29 @@ internal sealed class TrayEngine : IDisposable
         TryWriteRecovery();
         Notify();
     }
-    private void CheckVisibleBoxedIcons()
+    private DateTime fastWatchUntil;
+    internal bool HasHealthyBoxedOwner(uint pid)
     {
-        // Bound cross-process rectangle queries per tick, even during unrelated
-        // mouse input. The full inventory still handles unavailable rectangles.
-        int count = Math.Min(4, visibilityWatch.Count);
-        for (int i = 0; i < count && visibilityWatch.Count > 0; i++)
+        if (pid == 0) return false;
+        foreach (var item in visibilityWatch)
         {
-            if (watchIndex >= visibilityWatch.Count) watchIndex = 0;
-            var item = visibilityWatch[watchIndex++];
+            uint actual;
+            if (item.MissingSince == DateTime.MinValue &&
+                GetWindowThreadProcessId(item.Window, out actual) != 0 &&
+                actual == pid && actual == item.OwnerProcessId)
+                return true;
+        }
+        return false;
+    }
+    private void CheckVisibleBoxedIcons(DateTime now)
+    {
+        for (int i = 0; i < visibilityWatch.Count; i++)
+        {
+            var item = visibilityWatch[i];
             if (clickVisibility.ContainsKey(item)) continue;
             Rectangle bounds;
-            if (GetIconBounds(item,out bounds)) RehideBoxedIcon(item,bounds);
+            if (GetIconBounds(item, out bounds) && RehideBoxedIcon(item, bounds))
+                fastWatchUntil = now.AddSeconds(15);
         }
     }
     private bool RehideBoxedIcon(TrayItem item,Rectangle bounds)

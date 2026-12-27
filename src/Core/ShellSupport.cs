@@ -13,18 +13,25 @@ internal static class Startup
     internal const string ApprovedRunKeyPath = @"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
     internal const string ValueName = "TrayBox";
     private static readonly byte[] ApprovedEnabledBytes = { 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 };
+    private static string cachedExecutablePath;
 
     internal static string CurrentExecutablePath()
     {
+        if (!String.IsNullOrEmpty(cachedExecutablePath)) return cachedExecutablePath;
         string path = null;
         try
         {
-            var module = Process.GetCurrentProcess().MainModule;
-            if (module != null) path = module.FileName;
+            using (var current = Process.GetCurrentProcess())
+            {
+                var module = current.MainModule;
+                if (module != null) path = module.FileName;
+            }
         }
         catch { }
         if (String.IsNullOrWhiteSpace(path)) path = Application.ExecutablePath;
-        return NormalizePath(path);
+        string normalized = NormalizePath(path);
+        if (!String.IsNullOrEmpty(normalized)) cachedExecutablePath = normalized;
+        return normalized;
     }
 
     internal static string ParseCommandPath(string command)

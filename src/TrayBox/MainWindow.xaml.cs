@@ -87,6 +87,10 @@ public sealed partial class MainWindow : Microsoft.UI.Xaml.Window, IDisposable
     private readonly DragPreviewWindow dragPreview = new DragPreviewWindow();
     private readonly Microsoft.UI.Dispatching.DispatcherQueueTimer previewTimer;
     private readonly Microsoft.UI.Dispatching.DispatcherQueueTimer windowDragTimer;
+    private readonly Microsoft.UI.Dispatching.DispatcherQueueTimer appearanceSaveTimer;
+    private bool appearanceSavePending;
+    private bool? cachedStartupEnabled;
+    private DateTime lastDeactivatedAt;
     private bool showing, tracking, dragCancelled, navigating, managing, itemPressed, windowDragging, disposed;
     private int activeWindowDragSeq;
     private int lastEndedWindowDragSeq;
@@ -154,6 +158,20 @@ public sealed partial class MainWindow : Microsoft.UI.Xaml.Window, IDisposable
         windowDragTimer.Interval = TimeSpan.FromMilliseconds(8);
         windowDragTimer.Tick += delegate { UpdateWindowDrag(); };
 
+        appearanceSaveTimer = DispatcherQueue.CreateTimer();
+        appearanceSaveTimer.Interval = TimeSpan.FromMilliseconds(250);
+        appearanceSaveTimer.IsRepeating = false;
+        appearanceSaveTimer.Tick += delegate
+        {
+            appearanceSaveTimer.Stop();
+            FlushPendingAppearanceSave();
+        };
+
+        Activated += delegate (object sender, WindowActivatedEventArgs e)
+        {
+            if (e.WindowActivationState == WindowActivationState.Deactivated) lastDeactivatedAt = DateTime.UtcNow;
+        };
+
         suspendTimer = DispatcherQueue.CreateTimer();
         suspendTimer.Interval = TimeSpan.FromMinutes(5);
         suspendTimer.IsRepeating = false;
@@ -177,7 +195,7 @@ public sealed partial class MainWindow : Microsoft.UI.Xaml.Window, IDisposable
             boundsTimer.Start();
         };
         boundsTimer = DispatcherQueue.CreateTimer();
-        boundsTimer.Interval = TimeSpan.FromMilliseconds(250);
+        boundsTimer.Interval = TimeSpan.FromMilliseconds(500);
         boundsTimer.Tick += delegate
         {
             if (!showing || IsMinimized() || tracking || itemPressed || navigating || groupDragActive || windowDragging) return;
@@ -268,11 +286,33 @@ public sealed partial class MainWindow : Microsoft.UI.Xaml.Window, IDisposable
     }
 
     internal void ShowBox(Point point) => OpenPanel(point, false);
+    internal void ToggleBox(Point point)
+    {
+        if (showing && !IsMinimized() &&
+            (GetForegroundWindow() == hwnd || (DateTime.UtcNow - lastDeactivatedAt).TotalMilliseconds <= 350))
+        {
+            Hide();
+            return;
+        }
+        OpenPanel(point, false);
+    }
     internal void OpenSettings(Point point) => OpenPanel(point, true);
+
+    private void ResumeWebViewIfNeeded()
+    {
+        try
+        {
+            var core = UiWebView.CoreWebView2;
+            if (core != null && core.IsSuspended) core.Resume();
+        }
+        catch { }
+    }
 
     private void OpenPanel(Point point, bool settings)
     {
         suspendTimer.Stop();
+        ResumeWebViewIfNeeded();
+        cachedStartupEnabled = null;
         _ = EnsureWebViewInitializedAsync();
         navigating = false;
         managing = false;
@@ -337,6 +377,7 @@ public sealed partial class MainWindow : Microsoft.UI.Xaml.Window, IDisposable
 
     private void Hide()
     {
+        FlushPendingAppearanceSave();
         if (!showing) return;
         if (windowDragging)
         {
@@ -376,7 +417,7 @@ public sealed partial class MainWindow : Microsoft.UI.Xaml.Window, IDisposable
             if (!item.Boxed && item.Callback != 0 && !TrayEngine.IsOwnIcon(item))
             {
                 bool found = engine.TryGetBounds(item, out Rectangle rect);
-                if (!found && (DateTime.UtcNow - accessibleBoundsAt).TotalSeconds < 2 &&
+                if (!found && (DateTime.UtcNow - accessibleBoundsAt).TotalSeconds < 5 &&
                     accessibleBounds.TryGetValue(item.Key, out Rectangle accessible))
                 {
                     rect = accessible;
@@ -389,7 +430,7 @@ public sealed partial class MainWindow : Microsoft.UI.Xaml.Window, IDisposable
 
     private void StartBoundsInspection()
     {
-        nextBoundsInspection = DateTime.UtcNow.AddSeconds(2);
+        nextBoundsInspection = DateTime.UtcNow.AddSeconds(4);
         if (boundsInspectionRunning) return;
         boundsInspectionRunning = true;
         IntPtr trayWindow = engine.NativeTrayWindow;
@@ -836,7 +877,9 @@ public sealed partial class MainWindow : Microsoft.UI.Xaml.Window, IDisposable
                 var latest = engine.Snapshot();
                 foreach (var target in targets)
                 {
-                    if ((targetedAttempts.TryGetValue(target.Key, out int attempts) && attempts >= MaxTargetedAttempts) || !TargetedTrayDiscovery.StillMatches(target))
+                    if ((targetedAttempts.TryGetValue(target.Key, out int attempts) && attempts >= MaxTargetedAttempts) ||
+                        engine.HasHealthyBoxedOwner((uint)target.Id) ||
+                        !TargetedTrayDiscovery.StillMatches(target))
                         continue;
                     bool stillMissing = false;
                     foreach (var icon in current)
@@ -939,6 +982,8 @@ public sealed partial class MainWindow : Microsoft.UI.Xaml.Window, IDisposable
 
     private void SaveAppearance()
     {
+        appearanceSaveTimer.Stop();
+        appearanceSavePending = false;
         ApplyAppearance();
         try
         {
@@ -950,6 +995,32 @@ public sealed partial class MainWindow : Microsoft.UI.Xaml.Window, IDisposable
             currentStatus = TextFor(TextKey.SettingsSaveFailed);
         }
         PushUiState();
+    }
+
+    private void SaveAppearanceDebounced()
+    {
+        ApplyAppearance();
+        currentStatus = TextFor(TextKey.SettingsSaved);
+        PushUiState();
+        appearanceSavePending = true;
+        appearanceSaveTimer.Stop();
+        appearanceSaveTimer.Start();
+    }
+
+    private void FlushPendingAppearanceSave()
+    {
+        appearanceSaveTimer.Stop();
+        if (!appearanceSavePending) return;
+        appearanceSavePending = false;
+        try
+        {
+            appearance.SaveTo(appearancePath);
+        }
+        catch
+        {
+            currentStatus = TextFor(TextKey.SettingsSaveFailed);
+            if (!disposed) PushUiState();
+        }
     }
 
     private void NavigateBack()
@@ -1110,6 +1181,7 @@ public sealed partial class MainWindow : Microsoft.UI.Xaml.Window, IDisposable
     {
         if (disposed) return;
         Hide();
+        FlushPendingAppearanceSave();
         openDeferTimer.Stop();
         suspendTimer.Stop();
         windowDragTimer.Stop();

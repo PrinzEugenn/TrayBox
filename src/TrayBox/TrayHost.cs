@@ -41,7 +41,7 @@ internal sealed class TrayHost : IDisposable
             engine = new TrayEngine(recovery, Path.Combine(dir, "selection.txt"));
         panel = new MainWindow(engine, Dispose, appearancePath, appearance);
         tray.MouseClick += delegate(object sender, MouseEventArgs e) {
-            if (e.Button == MouseButtons.Left) panel.ShowBox(Cursor.Position);
+            if (e.Button == MouseButtons.Left) panel.ToggleBox(Cursor.Position);
             else if (e.Button == MouseButtons.Right) ShowQuickMenu();
         };
         refresh = new System.Windows.Forms.Timer { Interval = 700 };

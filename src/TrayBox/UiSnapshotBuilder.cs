@@ -90,6 +90,8 @@ internal sealed class UiSnapshotBuilder
     private int rev;
     private readonly Dictionary<string, (ulong Fingerprint, int Version)> iconVersions =
         new Dictionary<string, (ulong, int)>(StringComparer.Ordinal);
+    private string cachedTextsLanguageTag;
+    private Dictionary<string, object> cachedTexts;
 
     private static readonly JsonSerializerOptions JsonOptions = new JsonSerializerOptions
     {
@@ -123,7 +125,7 @@ internal sealed class UiSnapshotBuilder
         root["status"] = input.Status ?? "";
         root["canUndo"] = input.CanUndo;
         root["appearance"] = BuildAppearance(input);
-        root["texts"] = BuildTexts();
+        root["texts"] = GetCachedTexts();
         if (input.IconsView != null) root["iconsView"] = BuildIconsView(input.IconsView);
         root["iconUpdates"] = iconUpdates;
         root["groupEditorError"] = input.GroupEditorErrorRequestId.HasValue
@@ -304,6 +306,17 @@ internal sealed class UiSnapshotBuilder
             ["highContrast"] = input.HighContrast,
             ["animationsEnabled"] = input.AnimationsEnabled
         };
+    }
+
+    private Dictionary<string, object> GetCachedTexts()
+    {
+        string tag = TrayText.LanguageTag;
+        if (cachedTexts == null || !String.Equals(cachedTextsLanguageTag, tag, StringComparison.Ordinal))
+        {
+            cachedTexts = BuildTexts();
+            cachedTextsLanguageTag = tag;
+        }
+        return cachedTexts;
     }
 
     // Every field of TextsDto in ui/src/bridge/types.ts, in declaration order.

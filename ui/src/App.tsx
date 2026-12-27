@@ -20,14 +20,20 @@ import { TestMenuView } from '@/views/TestMenuView'
 
 setGlassTempo('quick')
 
+function setAttrIfChanged(el: HTMLElement, name: string, value: string) {
+  if (el.getAttribute(name) !== value) el.setAttribute(name, value)
+}
+
 function applyDocumentTheme(dark: boolean, highContrast: boolean, languageTag: string, animationsEnabled: boolean) {
   const root = document.documentElement
-  root.lang = languageTag || 'zh-CN'
-  root.classList.toggle('dark', dark)
-  root.setAttribute('data-theme', dark ? 'dark' : 'light')
-  root.setAttribute('data-high-contrast', highContrast ? 'true' : 'false')
-  root.setAttribute('data-reduced-motion', animationsEnabled ? 'false' : 'true')
-  root.style.colorScheme = dark ? 'dark' : 'light'
+  const nextLang = languageTag || 'zh-CN'
+  if (root.lang !== nextLang) root.lang = nextLang
+  if (root.classList.contains('dark') !== dark) root.classList.toggle('dark', dark)
+  setAttrIfChanged(root, 'data-theme', dark ? 'dark' : 'light')
+  setAttrIfChanged(root, 'data-high-contrast', highContrast ? 'true' : 'false')
+  setAttrIfChanged(root, 'data-reduced-motion', animationsEnabled ? 'false' : 'true')
+  const nextScheme = dark ? 'dark' : 'light'
+  if (root.style.colorScheme !== nextScheme) root.style.colorScheme = nextScheme
 }
 
 export default function App() {

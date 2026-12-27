@@ -126,6 +126,7 @@ export function TopBar({ snapshot }: { snapshot: MainStateSnapshot }) {
         <GlassButtonGroupItem
           aria-label={texts.minimize}
           title={texts.minimize}
+          className="transition-colors duration-200 ease-out hover:bg-black/8 active:bg-black/14 dark:hover:bg-white/12 dark:active:bg-white/18"
           onClick={() => sendToHost({ type: 'windowMinimize' })}
         >
           <Minus size={14} strokeWidth={1.9} style={{ width: 14, height: 14 }} />
@@ -134,6 +135,7 @@ export function TopBar({ snapshot }: { snapshot: MainStateSnapshot }) {
         <GlassButtonGroupItem
           aria-label={texts.close}
           title={texts.close}
+          className="transition-colors duration-200 ease-out hover:bg-red-500/85 hover:text-white active:bg-red-600/90 dark:hover:bg-red-500/80 dark:hover:text-white dark:active:bg-red-600/85"
           onClick={() => sendToHost({ type: 'windowClose' })}
         >
           <X size={14} strokeWidth={1.9} style={{ width: 14, height: 14 }} />

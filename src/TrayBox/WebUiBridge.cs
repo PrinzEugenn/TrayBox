@@ -162,6 +162,17 @@ public sealed partial class MainWindow
         bool isPublic = false;
         isPublic = true;
 
+        bool startupEnabled;
+        if (view == PanelView.Appearance || !cachedStartupEnabled.HasValue)
+        {
+            startupEnabled = Startup.Enabled;
+            cachedStartupEnabled = startupEnabled;
+        }
+        else
+        {
+            startupEnabled = cachedStartupEnabled.Value;
+        }
+
         return new UiSnapshotInput
         {
             View = view.ToString(),
@@ -173,7 +184,7 @@ public sealed partial class MainWindow
             CanUndo = CanShowUndo(),
             Appearance = appearance,
             ResolvedDark = Root.ActualTheme == Microsoft.UI.Xaml.ElementTheme.Dark,
-            StartupEnabled = Startup.Enabled,
+            StartupEnabled = startupEnabled,
             HighContrast = accessibility.HighContrast,
             AnimationsEnabled = systemUi.AnimationsEnabled,
             IconsView = iconsView,
@@ -480,13 +491,13 @@ public sealed partial class MainWindow
 
                 case "setOpacity":
                     appearance.Opacity = Math.Clamp(root.GetProperty("value").GetInt32(), 80, 100);
-                    SaveAppearance();
+                    SaveAppearanceDebounced();
                     break;
 
                 case "setStartup":
                     {
                         bool enable = root.GetProperty("value").GetBoolean();
-                        try { Startup.Enabled = enable; PushUiState(); }
+                        try { Startup.Enabled = enable; cachedStartupEnabled = enable; PushUiState(); }
                         catch { SetStatus(TextFor(TextKey.StartupChangeFailed)); }
                         break;
                     }

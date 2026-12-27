@@ -1,7 +1,7 @@
 'use client'
 
 import { Info, Search } from 'lucide-react'
-import { useState, type ReactNode } from 'react'
+import { memo, useMemo, useState, type ReactNode } from 'react'
 
 import { getCachedIconUrl, sendToHost } from '@/bridge/hostBridge'
 import {
@@ -70,7 +70,7 @@ function StatusLine({ children }: { children: ReactNode }) {
 }
 
 /** One item of the unavailable list: visible label + cause summary, with a glass popover for source details. */
-function UnavailableRow({
+const UnavailableRow = memo(function UnavailableRow({
   item,
   texts,
 }: {
@@ -106,9 +106,15 @@ function UnavailableRow({
       </GlassPopover>
     </li>
   )
-}
+})
 
-function CollectedRow({ row, dark }: { row: IconSettingRowDto; dark: boolean }) {
+const CollectedRow = memo(function CollectedRow({
+  row,
+  dark,
+}: {
+  row: IconSettingRowDto
+  dark: boolean
+}) {
   return (
     <li className={ROW}>
       <AppIcon itemKey={row.key} />
@@ -120,9 +126,15 @@ function CollectedRow({ row, dark }: { row: IconSettingRowDto; dark: boolean }) 
       />
     </li>
   )
-}
+})
 
-function AvailableRow({ row, dark }: { row: IconSettingRowDto; dark: boolean }) {
+const AvailableRow = memo(function AvailableRow({
+  row,
+  dark,
+}: {
+  row: IconSettingRowDto
+  dark: boolean
+}) {
   return (
     <li className={ROW}>
       <AppIcon itemKey={row.key} />
@@ -134,7 +146,7 @@ function AvailableRow({ row, dark }: { row: IconSettingRowDto; dark: boolean }) 
       />
     </li>
   )
-}
+})
 
 /**
  * The tray-icons settings pane: search and refresh, then the icons the host knows about,
@@ -147,14 +159,38 @@ export function IconsView({ snapshot }: IconsViewProps) {
   const [query, setQuery] = useState('')
 
   const needle = query.trim().toLowerCase()
-  const matches = (value: string) => needle === '' || value.toLowerCase().includes(needle)
 
-  const collected = (iconsView?.collected ?? []).filter((row) => matches(row.label))
-  const offline = (iconsView?.offline ?? []).filter(
-    (row) => matches(row.label) || matches(row.path),
+  const collected = useMemo(
+    () =>
+      (iconsView?.collected ?? []).filter(
+        (row) => needle === '' || row.label.toLowerCase().includes(needle),
+      ),
+    [iconsView, needle],
   )
-  const available = (iconsView?.available ?? []).filter((row) => matches(row.label))
-  const unavailable = (iconsView?.unavailable ?? []).filter((item) => matches(item.label))
+  const offline = useMemo(
+    () =>
+      (iconsView?.offline ?? []).filter(
+        (row) =>
+          needle === '' ||
+          row.label.toLowerCase().includes(needle) ||
+          row.path.toLowerCase().includes(needle),
+      ),
+    [iconsView, needle],
+  )
+  const available = useMemo(
+    () =>
+      (iconsView?.available ?? []).filter(
+        (row) => needle === '' || row.label.toLowerCase().includes(needle),
+      ),
+    [iconsView, needle],
+  )
+  const unavailable = useMemo(
+    () =>
+      (iconsView?.unavailable ?? []).filter(
+        (item) => needle === '' || item.label.toLowerCase().includes(needle),
+      ),
+    [iconsView, needle],
+  )
 
   const inspecting = iconsView?.inspecting ?? false
   const inspectFailed = iconsView?.inspectFailed ?? false
